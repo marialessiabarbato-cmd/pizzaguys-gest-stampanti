@@ -2,7 +2,7 @@ import { printQueued } from "./print-queue.js";
 import { randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { roundToFiveCents } from "@pizzaguys/fiscal";
+import { createMockReceipt, roundToFiveCents } from "@pizzaguys/fiscal";
 import type { MockReceipt } from "@pizzaguys/fiscal";
 import { formatMockReceiptText } from "@pizzaguys/fiscal";
 import type { FiscalDocumentType, InvoiceCustomer, PaymentMethod, PaymentSplit, WsEnvelope } from "@pizzaguys/types";
@@ -10,7 +10,13 @@ import type { EdgeDatabase } from "@pizzaguys/edge-db";
 import { printers } from "@pizzaguys/edge-db";
 import { buildReceiptCopyTicket } from "@pizzaguys/escpos";
 import { createHardwareBridge } from "@pizzaguys/hardware-bridge";
-import { billLinesForCheck, billToReceiptLines, FULL_MEAL_RECEIPT_LABEL, type BillLine } from "./bill.js";
+import {
+  billLinesForCheck,
+  billToReceiptLines,
+  DISCOUNT_LINE_ID,
+  FULL_MEAL_RECEIPT_LABEL,
+  type BillLine,
+} from "./bill.js";
 import { getCounterOrder, markCounterOrderPaid } from "./counter-order.js";
 import { consolidateBillForTable } from "./cover-charge.js";
 import {
@@ -30,10 +36,10 @@ import {
   getOrderByTable,
   getRomanSplit,
   getSubmittedOrdersByTable,
-  isAnalyticSplitComplete,
   markAnalyticCheckPaid,
   recordRomanSharePaid,
   setTableFree,
+  setTableOperational,
 } from "./runtime.js";
 import { reportPrintFailures } from "./print-alerts.js";
 import { CASH_SESSION_CLOSED, getOpenCashSession } from "./cash-session.js";
@@ -182,7 +188,57 @@ function normalizePaymentSplits(
   };
 }
 
+/** Tavoli con un incasso in corso: un secondo colpo sullo stesso tavolo viene rifiutato. */
+const paymentsInFlight = new Set<string>();
+/** Ultimo incasso riuscito per tavolo: serve a fermare il "doppio clic" che arriva a incasso già concluso. */
+const recentPayments = new Map<string, { key: string; at: number }>();
+const DUPLICATE_PAYMENT_WINDOW_MS = 8_000;
+
+function paymentGuardKey(params: ExecutePaymentParams): string {
+  // Per lo split romano ogni quota è un incasso diverso: la chiave cambia con le quote già pagate.
+  const quota = getRomanSplit(params.tableId)?.paidShares ?? "-";
+  return [params.splitMode ?? "FULL", params.checkId ?? "-", params.documentType ?? "RECEIPT", quota].join("|");
+}
+
+/** Per i test: azzera le protezioni anti-doppio incasso. */
+export function resetPaymentGuards() {
+  paymentsInFlight.clear();
+  recentPayments.clear();
+}
+
 export async function executeTablePayment(
+  params: ExecutePaymentParams,
+): Promise<ExecutePaymentResult | { ok: false; error: string; status?: number; code?: string }> {
+  if (paymentsInFlight.has(params.tableId)) {
+    return {
+      ok: false,
+      error: "Incasso già in corso su questo tavolo: attendi la fine dell'operazione",
+      status: 409,
+      code: "PAYMENT_IN_PROGRESS",
+    };
+  }
+  const recent = recentPayments.get(params.tableId);
+  if (recent && recent.key === paymentGuardKey(params) && Date.now() - recent.at < DUPLICATE_PAYMENT_WINDOW_MS) {
+    return {
+      ok: false,
+      error: "Questo incasso è appena stato registrato: non è stato emesso un secondo scontrino",
+      status: 409,
+      code: "PAYMENT_DUPLICATE",
+    };
+  }
+  paymentsInFlight.add(params.tableId);
+  try {
+    const result = await executeTablePaymentUnguarded(params);
+    if (result.ok) {
+      recentPayments.set(params.tableId, { key: paymentGuardKey(params), at: Date.now() });
+    }
+    return result;
+  } finally {
+    paymentsInFlight.delete(params.tableId);
+  }
+}
+
+async function executeTablePaymentUnguarded(
   params: ExecutePaymentParams,
 ): Promise<ExecutePaymentResult | { ok: false; error: string; status?: number; code?: string }> {
   // Unico punto per REST e WebSocket (conferma pagamento palmare, scontrino da cassa).
@@ -255,30 +311,15 @@ export async function executeTablePayment(
     const check = analytic.checks.find((c) => c.id === params.checkId);
     if (!check) return { ok: false, error: "Conto non trovato", status: 404 };
     if (check.paid) return { ok: false, error: "Conto già pagato", status: 400 };
-    const otherUnpaid = analytic.checks.filter((c) => c.id !== check.id && !c.paid).length;
-    const unassigned = bill.analyticSplit?.unassignedLineIds.length ?? 0;
-    if (otherUnpaid === 0 && unassigned > 0) {
-      // Ultimo conto: se resta qualcosa fuori dai conti (es. coperti) il tavolo si chiuderebbe
-      // senza che nessuno l'abbia pagato.
-      return {
-        ok: false,
-        error: `${unassigned === 1 ? "C'è 1 riga" : `Ci sono ${unassigned} righe`} non assegnate a nessun conto (es. coperti): spostale su un conto prima di incassare l'ultimo`,
-        status: 409,
-      };
-    }
     const checkLines = billLinesForCheck(bill, params.checkId);
     if (checkLines.length === 0) {
       return { ok: false, error: "Nessuna riga nel conto selezionato", status: 400 };
     }
     payAmount = roundToFiveCents(checkLines.reduce((s, l) => s + l.lineTotal, 0));
     receiptLines = billToReceiptLines(bill, payAmount, checkLines);
-  } else if (analytic && !isAnalytic) {
-    return {
-      ok: false,
-      error: "Split analitico attivo — paga i singoli conti",
-      status: 400,
-    };
   } else {
+    // Pagamento intero del tavolo. Con uno split analitico già incassato in parte paga il resto
+    // (le righe dei conti pagati non sono più nel conto).
     payAmount = roundToFiveCents(payAmount);
     const useFullMeal = params.fullMealReceipt && docType === "INVOICE";
     receiptLines = billToReceiptLines(
@@ -293,7 +334,33 @@ export async function executeTablePayment(
     return { ok: false, error: "Dati cliente obbligatori per fattura", status: 400 };
   }
 
-  const normalized = normalizePaymentSplits(payAmount, params);
+  // Conto azzerato (sconto 100% / omaggio): nessun incasso. Si registra un documento di omaggio
+  // locale; l'RT non emette scontrini a 0 € (da confermare con il commercialista).
+  const isZeroTotal = payAmount <= 0;
+  if (isZeroTotal && docType === "INVOICE") {
+    return { ok: false, error: "Fattura non emettibile su un conto a € 0,00", status: 400 };
+  }
+  if (isZeroTotal && isRoman) {
+    return { ok: false, error: "Nessun importo da dividere alla romana", status: 400 };
+  }
+  let zeroSourceLines: BillLine[] = [];
+  if (isZeroTotal) {
+    const base = isAnalytic && params.checkId ? billLinesForCheck(bill, params.checkId) : bill.lines;
+    zeroSourceLines = base.filter((l) => l.id !== DISCOUNT_LINE_ID);
+    if (zeroSourceLines.length === 0) {
+      return { ok: false, error: "Nessuna voce da registrare", status: 400 };
+    }
+    receiptLines = zeroSourceLines.map((l) => ({
+      name: l.name,
+      quantity: l.quantity,
+      unitPrice: 0,
+      vatRate: 10 as const,
+    }));
+  }
+
+  const normalized: ReturnType<typeof normalizePaymentSplits> = isZeroTotal
+    ? { ok: true, splits: [{ paymentMethod: "OTHER", amount: 0 }], primary: "OTHER" }
+    : normalizePaymentSplits(payAmount, params);
   if (!normalized.ok) {
     return { ok: false, error: normalized.error, status: 400 };
   }
@@ -301,15 +368,31 @@ export async function executeTablePayment(
   const paymentMethod = normalized.primary;
   const cashSplit = paymentSplits.find((s) => s.paymentMethod === "CASH");
 
-  const receiptResult = await hardware.emitReceipt({
-    locationId: params.locationId,
-    tableId: params.tableId,
-    paymentMethod,
-    documentType: params.documentType ?? "RECEIPT",
-    lines: receiptLines,
-    amountReceived: cashSplit?.amountReceived,
-    paymentSplits,
-  });
+  const receiptResult = isZeroTotal
+    ? {
+        success: true as const,
+        receipt: {
+          ...createMockReceipt({
+            locationId: params.locationId,
+            tableId: params.tableId,
+            paymentMethod,
+            documentType: "RECEIPT",
+            lines: receiptLines,
+          }),
+          id: `OMAGGIO-${randomUUID().slice(0, 8).toUpperCase()}`,
+          fiscalNote: "OMAGGIO - SCONTO 100% - DOCUMENTO NON FISCALE",
+        },
+        error: undefined,
+      }
+    : await hardware.emitReceipt({
+        locationId: params.locationId,
+        tableId: params.tableId,
+        paymentMethod,
+        documentType: params.documentType ?? "RECEIPT",
+        lines: receiptLines,
+        amountReceived: cashSplit?.amountReceived,
+        paymentSplits,
+      });
 
   if (!receiptResult.success || !receiptResult.receipt) {
     return { ok: false, error: receiptResult.error ?? "Errore emissione scontrino", status: 500 };
@@ -406,12 +489,28 @@ export async function executeTablePayment(
       romanSplitComplete = true;
     }
   } else if (isAnalytic && analytic && params.checkId) {
-    const updated = markAnalyticCheckPaid(params.tableId, params.checkId);
-    if (updated && isAnalyticSplitComplete(updated)) {
+    // Le righe del conto diventano "pagate": il totale scende e il tavolo resta operativo.
+    markAnalyticCheckPaid(
+      params.tableId,
+      params.checkId,
+      paidBillLines.map((l) => l.id),
+    );
+    const after = consolidateBillForTable(params.edgeDb, params.tableId);
+    const remaining = after.lines.filter((l) => l.id !== DISCOUNT_LINE_ID);
+    if (remaining.length === 0) {
+      // Tutte le righe incassate: nessuno è rimasto al tavolo.
       clearTableOrders(params.tableId);
       setTableFree(params.tableId);
       tableFreed = true;
       analyticSplitComplete = true;
+    } else {
+      setTableOperational(params.tableId);
+      broadcast({
+        type: "TABLE_STATUS_UPDATE",
+        payload: { tableId: params.tableId, status: "OCCUPIED" },
+        timestamp: new Date().toISOString(),
+        messageId: randomUUID(),
+      });
     }
   } else {
     if (roman) clearRomanSplit(params.tableId);

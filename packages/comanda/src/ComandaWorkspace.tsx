@@ -29,6 +29,7 @@ import { NoteModal } from "./ui/NoteModal";
 import { PinModal } from "./ui/PinModal";
 import { PriceOverrideModal } from "./ui/PriceOverrideModal";
 import { CashClosedBanner } from "./ui/CashClosedBanner";
+import { BulkStornoSheet } from "./ui/BulkStornoSheet";
 import { StornoQtyModal } from "./ui/StornoQtyModal";
 import { VariantSheet } from "./ui/VariantSheet";
 import type { Comanda } from "./useComanda";
@@ -146,6 +147,7 @@ export function ComandaWorkspace({
 
   /** Sposta in blocco: portata da cui si parte (tutti i suoi piatti preselezionati) */
   const [bulkCourseFrom, setBulkCourseFrom] = useState<number | null>(null);
+  const [bulkStornoOpen, setBulkStornoOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const [marciaPicker, setMarciaPicker] = useState(false);
   const [exitConfirm, setExitConfirm] = useState(false);
@@ -364,9 +366,19 @@ export function ComandaWorkspace({
     <div ref={comandaRef} className="space-y-4 p-3">
       {submittedLines.length > 0 && (
         <section>
-          <h2 className="mb-2 text-xs font-semibold uppercase tracking-wide text-[hsl(var(--pg-muted-foreground))]">
-            Già inviati
-          </h2>
+          <div className="mb-2 flex items-center justify-between">
+            <h2 className="text-xs font-semibold uppercase tracking-wide text-[hsl(var(--pg-muted-foreground))]">
+              Già inviati
+            </h2>
+            <button
+              type="button"
+              disabled={needsLock}
+              onClick={() => setBulkStornoOpen(true)}
+              className="min-h-8 rounded-full border border-[hsl(var(--pg-border))] bg-[hsl(var(--pg-background))] px-3 text-xs font-semibold disabled:opacity-40"
+            >
+              Storna…
+            </button>
+          </div>
           <ul className="space-y-2">
             {submittedLines.map((l) => {
               const remaining = l.quantity - (l.voidedQuantity ?? 0);
@@ -899,6 +911,17 @@ export function ComandaWorkspace({
           variant={confirmCopy.variant}
           onConfirm={executeEditConfirm}
           onCancel={() => setEditConfirm(null)}
+        />
+      )}
+
+      {bulkStornoOpen && (
+        <BulkStornoSheet
+          lines={submittedLines}
+          onConfirm={(chosen) => {
+            setBulkStornoOpen(false);
+            void c.executeStornoBatch(chosen);
+          }}
+          onCancel={() => setBulkStornoOpen(false)}
         />
       )}
 

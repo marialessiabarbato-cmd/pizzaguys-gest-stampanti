@@ -50,13 +50,13 @@ export function TableDiscountModal({
     mode === "cover" ||
     (Number.isFinite(num) &&
       num > 0 &&
-      (mode === "percent" ? num <= maxPercent : num <= total + (currentAmount ?? 0)));
+      (mode === "percent" ? num <= maxPercent || num === 100 : num <= total + (currentAmount ?? 0)));
 
   const submit = () => {
     if (!valid) return;
     if (mode === "percent") {
       const req: TableDiscountRequest = { kind: "percent", percent: Math.round(num * 100) / 100 };
-      if (num > pinThreshold) setPinFor(req);
+      if (num > pinThreshold || num >= 100) setPinFor(req);
       else onApply(req);
       return;
     }
@@ -127,7 +127,7 @@ export function TableDiscountModal({
         ) : (
           <label className="block text-sm">
             {mode === "percent"
-              ? `Percentuale su tutte le righe (max ${maxPercent}%, es. 0,75)`
+              ? `Percentuale su tutte le righe (max ${maxPercent}%, es. 0,75; 100% = omaggio con PIN)`
               : "Importo da scontare in euro"}
             <input
               type="text"
@@ -143,7 +143,22 @@ export function TableDiscountModal({
                 {currentAmount ? ` · sostituisce lo sconto attuale di ${euro(currentAmount)}` : ""}
               </span>
             )}
-            {mode === "percent" && num > pinThreshold && (
+            {mode === "percent" && (
+              <Button
+                type="button"
+                variant="outline"
+                className="mt-2 min-h-11 w-full"
+                onClick={() => setValue("100")}
+              >
+                Omaggio 100% (conto a zero)
+              </Button>
+            )}
+            {mode === "percent" && num >= 100 && (
+              <span className="mt-1 block text-xs text-orange-600">
+                Conto a € 0,00 — verrà emesso un documento di omaggio · richiesto PIN manager
+              </span>
+            )}
+            {mode === "percent" && num > pinThreshold && num < 100 && (
               <span className="mt-1 block text-xs text-orange-600">Oltre {pinThreshold}% — richiesto PIN manager</span>
             )}
           </label>

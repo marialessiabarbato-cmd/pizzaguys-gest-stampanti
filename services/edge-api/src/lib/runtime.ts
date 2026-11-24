@@ -102,6 +102,8 @@ export interface TableRuntime {
   coverWaived?: boolean;
   /** Ultimo invio ai reparti: Spedisci, Marcia/sollecito, dolci (F18) */
   lastKitchenAt?: string;
+  /** X DOLCE già premuto: i dolci aggiunti dopo partono subito con Spedisci */
+  dessertReleasedAt?: string;
 }
 
 export interface RomanSplit {
@@ -134,6 +136,8 @@ export interface AnalyticSplit {
   tableId: string;
   checks: AnalyticCheck[];
   startedAt: string;
+  /** Righe già incassate con un conto: restano sul tavolo ma non sono più da pagare né stornabili. */
+  paidLineIds?: string[];
 }
 
 const tableRuntime = new Map<string, TableRuntime>();
@@ -447,7 +451,7 @@ export function startAnalyticSplit(tableId: string, checkCount: number): Analyti
   }));
   const split: AnalyticSplit = { tableId, checks, startedAt: new Date().toISOString() };
   analyticSplits.set(tableId, split);
-  setSplitInProgress(tableId);
+  // Lo split analitico NON blocca il tavolo: si può continuare a ordinare, stornare, scontare.
   return split;
 }
 
@@ -458,26 +462,37 @@ export function updateAnalyticSplit(
   const existing = analyticSplits.get(tableId);
   if (!existing) return { ok: false, error: "Split analitico non attivo" };
 
-  const paidById = new Map(existing.checks.map((c) => [c.id, c.paid]));
+  const previous = new Map(existing.checks.map((c) => [c.id, c]));
   const updated: AnalyticSplit = {
     ...existing,
-    checks: checks.map((c) => ({
-      id: c.id,
-      label: c.label,
-      lineIds: c.lineIds,
-      paid: paidById.get(c.id) ?? false,
-    })),
+    checks: checks.map((c) => {
+      const before = previous.get(c.id);
+      // Un conto già pagato non cambia più, qualunque cosa mandi il client.
+      if (before?.paid) return before;
+      return { id: c.id, label: c.label, lineIds: c.lineIds, paid: false };
+    }),
   };
+  // I conti pagati non si possono togliere.
+  for (const before of existing.checks) {
+    if (before.paid && !updated.checks.some((c) => c.id === before.id)) {
+      updated.checks.push(before);
+    }
+  }
   analyticSplits.set(tableId, updated);
   return { ok: true, split: updated };
 }
 
-export function markAnalyticCheckPaid(tableId: string, checkId: string): AnalyticSplit | undefined {
+export function markAnalyticCheckPaid(
+  tableId: string,
+  checkId: string,
+  paidLineIds: string[] = [],
+): AnalyticSplit | undefined {
   const split = analyticSplits.get(tableId);
   if (!split) return undefined;
   const updated: AnalyticSplit = {
     ...split,
     checks: split.checks.map((c) => (c.id === checkId ? { ...c, paid: true } : c)),
+    paidLineIds: [...new Set([...(split.paidLineIds ?? []), ...paidLineIds])],
   };
   analyticSplits.set(tableId, updated);
   return updated;
@@ -485,6 +500,30 @@ export function markAnalyticCheckPaid(tableId: string, checkId: string): Analyti
 
 export function isAnalyticSplitComplete(split: AnalyticSplit): boolean {
   return split.checks.length > 0 && split.checks.every((c) => c.paid);
+}
+
+/** Righe già incassate con un conto analitico. */
+export function getPaidLineIds(tableId: string): Set<string> {
+  return new Set(analyticSplits.get(tableId)?.paidLineIds ?? []);
+}
+
+/** Almeno un conto analitico è già stato incassato. */
+export function analyticHasPayments(tableId: string): boolean {
+  return analyticSplits.get(tableId)?.checks.some((c) => c.paid) ?? false;
+}
+
+/** Riporta il tavolo operativo (OCCUPIED) dopo un incasso parziale. */
+export function setTableOperational(tableId: string) {
+  const current = getTableRuntime(tableId);
+  if (current.status === "FREE") return;
+  tableRuntime.set(tableId, {
+    ...current,
+    tableId,
+    status: "OCCUPIED",
+    lockedBy: undefined,
+    lockedByName: undefined,
+    lockedAt: undefined,
+  });
 }
 
 export function clearAnalyticSplit(tableId: string) {
@@ -510,24 +549,30 @@ export function cancelActiveSplit(
       error: "Hai già incassato una quota: completa lo split o storna i documenti",
     };
   }
-  if (analytic?.checks.some((c) => c.paid)) {
+  if (!roman && analytic?.checks.some((c) => c.paid)) {
     return {
       ok: false,
       error: "Hai già incassato un conto: completa lo split o storna i documenti",
     };
   }
 
-  clearRomanSplit(tableId);
-  clearAnalyticSplit(tableId);
+  // Se c'è un resto alla romana si annulla solo quello: i conti analitici già pagati restano.
+  if (roman) {
+    clearRomanSplit(tableId);
+  } else {
+    clearAnalyticSplit(tableId);
+  }
   const current = getTableRuntime(tableId);
-  tableRuntime.set(tableId, {
-    ...current,
-    tableId,
-    status: "OCCUPIED",
-    lockedBy: undefined,
-    lockedByName: undefined,
-    lockedAt: undefined,
-  });
+  if (current.status === "SPLIT_IN_PROGRESS") {
+    tableRuntime.set(tableId, {
+      ...current,
+      tableId,
+      status: "OCCUPIED",
+      lockedBy: undefined,
+      lockedByName: undefined,
+      lockedAt: undefined,
+    });
+  }
   return { ok: true };
 }
 
@@ -604,11 +649,12 @@ export function applyTableDiscount(
   discountPresetLabel?: string,
 ): { ok: boolean; updatedLines: number; error?: string } {
   let updatedLines = 0;
+  const paidIds = getPaidLineIds(tableId);
   for (const [orderId, order] of orders) {
     if (order.tableId !== tableId) continue;
     const lines = order.lines.map((l) => {
       const effectiveQty = l.quantity - (l.voidedQuantity ?? 0);
-      if (effectiveQty <= 0) return l;
+      if (effectiveQty <= 0 || paidIds.has(l.id)) return l;
       updatedLines += 1;
       return { ...l, discountPercent, discountToken, discountPresetLabel };
     });
@@ -720,6 +766,9 @@ export function stornoLine(
   if (!order?.submittedAt) return { ok: false, error: "Ordine non trovato o non inviato" };
   const line = order.lines.find((l) => l.id === lineId);
   if (!line) return { ok: false, error: "Riga non trovata" };
+  if (getPaidLineIds(order.tableId).has(lineId)) {
+    return { ok: false, error: "Riga già pagata: non si può stornare" };
+  }
   const voided = line.voidedQuantity ?? 0;
   const remaining = line.quantity - voided;
   const qty = quantity ?? remaining;
@@ -918,6 +967,19 @@ export function releaseDessertQueue(tableId: string): KdsTicket[] {
       released.push(updated);
     }
   }
+  if (released.length > 0) {
+    // I dolci ora sono in cucina: le righe non sono più "in coda" (serve a ricostruire i ticket KDS
+    // senza rimetterli in coda e a sapere che uno storno deve stampare l'annullo).
+    for (const [orderId, order] of orders) {
+      if (order.tableId !== tableId || !order.lines.some((l) => l.dessertDefer)) continue;
+      orders.set(orderId, {
+        ...order,
+        lines: order.lines.map((l) => (l.dessertDefer ? { ...l, dessertDefer: false } : l)),
+      });
+    }
+  }
+  const current = getTableRuntime(tableId);
+  tableRuntime.set(tableId, { ...current, tableId, dessertReleasedAt: new Date().toISOString() });
   return released;
 }
 

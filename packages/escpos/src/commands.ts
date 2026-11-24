@@ -15,6 +15,8 @@ export const CMD_DOUBLE_SIZE = Buffer.from([GS, 0x21, 0x11]);
 export const CMD_NORMAL_SIZE = Buffer.from([GS, 0x21, 0x00]);
 /** Solo altezza doppia: lettere alte e strette, la riga resta di LINE_WIDTH caratteri. */
 export const CMD_DOUBLE_HEIGHT = Buffer.from([GS, 0x21, 0x01]);
+/** Tripla altezza e larghezza (16 colonne): solo per il numero del tavolo in testa alla comanda. */
+export const CMD_TRIPLE_SIZE = Buffer.from([GS, 0x21, 0x22]);
 export const CMD_REVERSE_ON = Buffer.from([GS, 0x42, 0x01]);
 export const CMD_REVERSE_OFF = Buffer.from([GS, 0x42, 0x00]);
 

@@ -18,6 +18,8 @@ interface BillLine {
   name: string;
   quantity: number;
   lineTotal: number;
+  /** Già incassata con un conto pagato: non si sposta più. */
+  paid?: boolean;
 }
 
 interface AnalyticCheck {
@@ -31,16 +33,21 @@ interface AnalyticCheck {
 interface TableBill {
   tableId: string;
   lines: BillLine[];
+  paidLines?: BillLine[];
+  total?: number;
   analyticSplit?: {
     checks: AnalyticCheck[];
     unassignedLineIds: string[];
     allAssigned: boolean;
+    hasPayments?: boolean;
+    paidTotal?: number;
   };
 }
 
 function DraggableLine({ line }: { line: BillLine }) {
   const { attributes, listeners, setNodeRef, transform, isDragging } = useDraggable({
     id: line.id,
+    disabled: line.paid === true,
   });
   const style = transform
     ? { transform: CSS.Translate.toString(transform), opacity: isDragging ? 0.5 : 1 }
@@ -52,7 +59,9 @@ function DraggableLine({ line }: { line: BillLine }) {
       style={style}
       {...listeners}
       {...attributes}
-      className="mb-2 cursor-grab rounded border border-[hsl(var(--pg-border))] bg-[hsl(var(--pg-background))] p-2 text-sm active:cursor-grabbing"
+      className={`mb-2 rounded border border-[hsl(var(--pg-border))] bg-[hsl(var(--pg-background))] p-2 text-sm ${
+        line.paid ? "opacity-60" : "cursor-grab active:cursor-grabbing"
+      }`}
     >
       <div className="font-medium">
         {line.quantity}× {line.name}
@@ -116,17 +125,28 @@ export function AnalyticSplitPanel({
   bill,
   onUpdated,
   onPayCheck,
+  onPayRest,
+  onRomanRest,
 }: {
   bill: TableBill;
   onUpdated: () => void;
   onPayCheck: (checkId: string, amount: number) => void;
+  /** Paga tutto quello che resta (righe non assegnate e conti non pagati). */
+  onPayRest?: () => void;
+  /** Divide il resto in N quote uguali (chi ha già pagato il suo non ne fa parte). */
+  onRomanRest?: (shares: number) => void;
 }) {
+  const remainingCovers = bill.lines.filter((l) => l.id.startsWith("__cover_charge__")).length;
+  const [restSharesInput, setRestSharesInput] = useState(String(Math.max(2, remainingCovers)));
   const [activeId, setActiveId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [checkCountInput, setCheckCountInput] = useState("2");
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 8 } }));
 
-  const lineMap = useMemo(() => new Map(bill.lines.map((l) => [l.id, l])), [bill.lines]);
+  const lineMap = useMemo(
+    () => new Map([...(bill.paidLines ?? []), ...bill.lines].map((l) => [l.id, l])),
+    [bill.lines, bill.paidLines],
+  );
   const split = bill.analyticSplit;
 
   const columns = useMemo(() => {
@@ -249,6 +269,57 @@ export function AnalyticSplitPanel({
       </div>
       {saving && (
         <p className="text-xs text-[hsl(var(--pg-muted-foreground))]">Salvataggio...</p>
+      )}
+      {split.checks.some((c) => c.paid) && bill.total != null && (
+        <div className="mt-2 space-y-2 rounded-lg border border-[hsl(var(--pg-border))] p-3">
+          <p className="text-sm font-semibold">
+            Resto da pagare: € {bill.total.toFixed(2)}
+            {bill.analyticSplit?.paidTotal != null && bill.analyticSplit.paidTotal > 0 && (
+              <span className="ml-2 text-xs font-normal text-[hsl(var(--pg-muted-foreground))]">
+                (già incassati € {bill.analyticSplit.paidTotal.toFixed(2)})
+              </span>
+            )}
+          </p>
+          <p className="text-xs text-[hsl(var(--pg-muted-foreground))]">
+            Il tavolo resta aperto: chi è rimasto può ordinare e pagare dopo. Le nuove righe finiscono in
+            «Non assegnato».
+          </p>
+          <div className="flex flex-wrap gap-2">
+            {onPayRest && (
+              <Button
+                className="min-h-11 flex-1"
+                disabled={saving || bill.total <= 0}
+                onClick={onPayRest}
+              >
+                Paga il resto
+              </Button>
+            )}
+            {onRomanRest && (
+              <div className="flex flex-1 gap-2">
+                <input
+                  type="number"
+                  min={2}
+                  max={20}
+                  value={restSharesInput}
+                  onChange={(e) => setRestSharesInput(e.target.value)}
+                  className="h-11 w-14 rounded-lg border border-[hsl(var(--pg-border))] px-2 text-center text-base"
+                  aria-label="Persone che dividono il resto"
+                />
+                <Button
+                  variant="outline"
+                  className="min-h-11 flex-1"
+                  disabled={saving || bill.total <= 0}
+                  onClick={() => {
+                    const shares = Number.parseInt(restSharesInput, 10);
+                    if (Number.isInteger(shares) && shares >= 2) onRomanRest(shares);
+                  }}
+                >
+                  Resto alla romana
+                </Button>
+              </div>
+            )}
+          </div>
+        </div>
       )}
       <DragOverlay>
         {activeLine ? <DraggableLine line={activeLine} /> : null}

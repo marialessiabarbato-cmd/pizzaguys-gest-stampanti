@@ -3,6 +3,7 @@ import { roundToFiveCents, splitRoundedTotal } from "@pizzaguys/fiscal";
 import {
   getAnalyticSplit,
   getOrderByTable,
+  getPaidLineIds,
   getRomanSplit,
   getSubmittedOrdersByTable,
   getTableRuntime,
@@ -17,6 +18,8 @@ export interface BillLine {
   lineTotal: number;
   discountPercent?: number;
   variants?: string[];
+  /** Riga già incassata con un conto analitico. */
+  paid?: boolean;
 }
 
 export interface RomanSplitInfo {
@@ -40,11 +43,19 @@ export interface AnalyticSplitInfo {
   unassignedLineIds: string[];
   allAssigned: boolean;
   allPaid: boolean;
+  /** Totale già incassato con i conti pagati. */
+  paidTotal: number;
+  /** Un conto è già stato incassato: il resto si può pagare o dividere alla romana. */
+  hasPayments: boolean;
 }
 
 export interface TableBill {
   tableId: string;
+  /** Righe ancora da pagare. */
   lines: BillLine[];
+  /** Righe già incassate (conti analitici pagati), solo per la visualizzazione. */
+  paidLines?: BillLine[];
+  /** Totale ancora da pagare. */
   total: number;
   orderCount: number;
   coverCharge?: { guestCount: number; unitPrice: number; lineTotal: number };
@@ -150,6 +161,17 @@ export function consolidateTableBill(tableId: string, coverCharge?: CoverChargeP
     };
   }
 
+  // Righe già incassate con un conto analitico: restano visibili ma non sono più da pagare.
+  const paidIds = getPaidLineIds(tableId);
+  let paidLines: BillLine[] = [];
+  if (paidIds.size > 0) {
+    paidLines = lines.filter((l) => paidIds.has(l.id)).map((l) => ({ ...l, paid: true }));
+    const unpaid = lines.filter((l) => !paidIds.has(l.id));
+    lines.length = 0;
+    lines.push(...unpaid);
+    total = roundToFiveCents(lines.reduce((sum, l) => sum + l.lineTotal, 0));
+  }
+
   // Sconto in euro: mai oltre il totale
   const discountAmount = getTableRuntime(tableId).discountAmount ?? 0;
   if (discountAmount > 0 && total > 0) {
@@ -180,21 +202,27 @@ export function consolidateTableBill(tableId: string, coverCharge?: CoverChargeP
   let analyticSplit: AnalyticSplitInfo | undefined;
   if (analytic) {
     const assigned = new Set(analytic.checks.flatMap((c) => c.lineIds));
-    const unassignedLineIds = lines.filter((l) => !assigned.has(l.id)).map((l) => l.id);
+    const unassignedLineIds = lines
+      .filter((l) => l.id !== DISCOUNT_LINE_ID && !assigned.has(l.id))
+      .map((l) => l.id);
+    const everyLine = [...paidLines, ...lines];
     const checks: AnalyticCheckInfo[] = analytic.checks.map((c) => ({
       id: c.id,
       label: c.label,
       lineIds: c.lineIds,
       total: Math.round(
-        lines.filter((l) => c.lineIds.includes(l.id)).reduce((s, l) => s + l.lineTotal, 0) * 100,
+        everyLine.filter((l) => c.lineIds.includes(l.id)).reduce((s, l) => s + l.lineTotal, 0) * 100,
       ) / 100,
       paid: c.paid,
     }));
+    const paidTotal = Math.round(paidLines.reduce((s, l) => s + l.lineTotal, 0) * 100) / 100;
     analyticSplit = {
       checks,
       unassignedLineIds,
       allAssigned: unassignedLineIds.length === 0 && lines.length > 0,
       allPaid: checks.length > 0 && checks.every((c) => c.paid),
+      paidTotal,
+      hasPayments: checks.some((c) => c.paid),
     };
   }
 
@@ -202,6 +230,7 @@ export function consolidateTableBill(tableId: string, coverCharge?: CoverChargeP
   return {
     tableId,
     lines,
+    paidLines: paidLines.length > 0 ? paidLines : undefined,
     total,
     orderCount: orders.length,
     coverCharge: coverChargeInfo,

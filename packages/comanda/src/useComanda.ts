@@ -661,6 +661,43 @@ export function useComanda(options: UseComandaOptions) {
     }
   };
 
+  /** Storno multiplo: un solo invio, un ticket ANNULLO per reparto. */
+  const executeStornoBatch = async (targets: SubmittedLine[]) => {
+    if (!operator || targets.length === 0) return;
+    try {
+      const result = await api<{
+        voided: Array<{ orderId: string; lineId: string; quantity: number }>;
+        skipped?: Array<{ lineId: string; name?: string; error: string }>;
+        printWarnings?: string[];
+      }>("/api/orders/storno-batch", {
+        method: "POST",
+        body: JSON.stringify({
+          lines: targets.map((l) => ({ orderId: l.orderId, lineId: l.lineId })),
+          operatorId: operator.id,
+          operatorName,
+        }),
+      });
+      printWarnings(result.printWarnings);
+      const done = new Map(result.voided.map((v) => [v.lineId, v.quantity]));
+      setSubmittedLines((prev) =>
+        prev.map((l) =>
+          done.has(l.lineId) ? { ...l, voidedQuantity: (l.voidedQuantity ?? 0) + (done.get(l.lineId) ?? 0) } : l,
+        ),
+      );
+      setSelectedSubmittedId(null);
+      const skipped = result.skipped ?? [];
+      setMessage(
+        skipped.length > 0
+          ? `Stornati ${result.voided.length} piatti — ${skipped.length} non stornabili (${skipped
+              .map((s) => s.name ?? "riga")
+              .join(", ")}: ${skipped[0]!.error})`
+          : `Storno di ${result.voided.length} ${result.voided.length === 1 ? "piatto" : "piatti"} inviato — ticket ANNULLO stampato`,
+      );
+    } catch {
+      setMessage("Storno non riuscito — riprova");
+    }
+  };
+
   const openPriceOverride = (target: { kind: "cart" | "submitted"; lineId: string }) => {
     const line =
       target.kind === "cart"
@@ -865,6 +902,7 @@ export function useComanda(options: UseComandaOptions) {
     requestStorno,
     repeatSubmitted,
     executeStorno,
+    executeStornoBatch,
     priceOverrideTarget,
     setPriceOverrideTarget,
     openPriceOverride,

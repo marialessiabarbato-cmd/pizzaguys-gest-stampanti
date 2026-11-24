@@ -9,6 +9,7 @@ import {
   callCourseSchema,
   releaseDessertSchema,
   setLinePriceSchema,
+  stornoBatchSchema,
   stornoLineSchema,
   updateTableGuestsSchema,
   upsertOrderSchema,
@@ -143,7 +144,8 @@ function validateOrderLines(
         return { ok: false, error: `Prezzo non valido per ${line.name}` };
       }
     }
-    if (line.discountPercent && line.discountPercent > maxDiscount) {
+    // 100% = omaggio: ammesso (sempre con token PIN), oltre il massimo della sede.
+    if (line.discountPercent && line.discountPercent > maxDiscount && line.discountPercent < 100) {
       return { ok: false, error: `Sconto oltre il massimo (${maxDiscount}%)` };
     }
     if (line.discountPercent && line.discountPercent > 0 && !line.discountToken) {
@@ -166,6 +168,8 @@ async function printVoidedLine(
     stornoBy: string;
     staffId: string;
     reason?: string;
+    /** Storno multiplo: il ticket di annullo viene stampato una volta sola a fine ciclo. */
+    skipPrint?: boolean;
   },
 ) {
   const { order, line, quantity: qty, stornoBy } = params;
@@ -182,13 +186,18 @@ async function printVoidedLine(
   const printer =
     app.edgeDb.select().from(printers).where(eq(printers.workCenter, workCenter)).get() ??
     app.edgeDb.select().from(printers).where(eq(printers.workCenter, "CUCINA")).get();
-  const printResult = await printQueued(app.edgeDb, {
-    kind: "ANNULLO",
-    tableLabel: tableLabel,
-    printerId: printer?.id ?? "printer-cucina",
-    label: `storno-${line.id}`,
-    payload: payload,
-  });
+  // Dolce ancora in coda (X DOLCE non premuto): in cucina non è mai arrivato, quindi non serve
+  // (e non deve uscire) un ticket di annullo. Resta registrato nel registro storni.
+  const neverReachedKitchen = line.dessertDefer === true;
+  const printResult: PrintResult = neverReachedKitchen || params.skipPrint
+    ? { success: true, printerId: "nessuna" }
+    : await printQueued(app.edgeDb, {
+        kind: "ANNULLO",
+        tableLabel: tableLabel,
+        printerId: printer?.id ?? "printer-cucina",
+        label: `storno-${line.id}`,
+        payload: payload,
+      });
 
   const value = Math.round(line.unitPrice * qty * 100) / 100;
   recordDayStorno(app.edgeDb, new Date().toISOString().slice(0, 10), {
@@ -228,8 +237,13 @@ async function printVoidedLine(
   });
   broadcastKdsUpdate({ cancellation });
 
-  const printWarnings = reportPrintFailures(app.edgeDb, "ANNULLO", tableLabel, [printResult]);
-  return { printResult, printWarnings, cancellation };
+  const printWarnings = reportPrintFailures(
+    app.edgeDb,
+    "ANNULLO",
+    tableLabel,
+    neverReachedKitchen || params.skipPrint ? [] : [printResult],
+  );
+  return { printResult, printWarnings, cancellation, neverReachedKitchen };
 }
 
 export async function orderRoutes(app: FastifyInstance) {
@@ -495,7 +509,7 @@ export async function orderRoutes(app: FastifyInstance) {
   });
 
   app.post<{ Params: { id: string } }>("/api/orders/:id/submit", async (req, reply) => {
-    const order = getOrder(req.params.id);
+    let order = getOrder(req.params.id);
     if (!order) return reply.status(404).send({ error: "Ordine non trovato" });
     if (order.submittedAt) return reply.status(409).send({ error: "Ordine già inviato" });
     if (!isCashSessionOpen(app.edgeDb)) return reply.status(409).send(CASH_SESSION_CLOSED);
@@ -512,6 +526,22 @@ export async function orderRoutes(app: FastifyInstance) {
           return reply.status(400).send({ error: "Token sconto non valido o già usato" });
         }
       }
+    }
+
+    // Dolci in coda (X DOLCE) solo se ordinati insieme al resto del pasto. Se l'invio contiene solo
+    // dolci, o X DOLCE è già stato premuto su questo tavolo, partono subito: altrimenti il cameriere
+    // vede "SPEDITO" ma in cucina non arriva nulla e il dolce non viene preparato.
+    const hasDeferredDessert = order.lines.some((l) => l.dessertDefer);
+    const hasOtherLines = order.lines.some((l) => !l.dessertDefer);
+    const dessertAlreadyReleased = getTableRuntime(order.tableId).dessertReleasedAt != null;
+    if (hasDeferredDessert && (!hasOtherLines || dessertAlreadyReleased)) {
+      order = {
+        ...order,
+        lines: order.lines.map((l) =>
+          l.dessertDefer ? { ...l, dessertDefer: false, course: 1, hold: false } : l,
+        ),
+      };
+      upsertOrder(order);
     }
 
     const table = app.edgeDb.select().from(tables).where(eq(tables.id, order.tableId)).get();
@@ -658,6 +688,91 @@ export async function orderRoutes(app: FastifyInstance) {
       staffId: operator.id,
     });
     return { ok: true, line: result.line, printResult, printWarnings, cancellation };
+  });
+
+  /**
+   * Storno di più piatti già inviati (selezione multipla in comanda). Ogni riga viene stornata per
+   * intero; i piatti già pagati con uno split analitico vengono saltati e segnalati. Un solo ticket
+   * ANNULLO per reparto con tutti i piatti.
+   */
+  app.post("/api/orders/storno-batch", async (req, reply) => {
+    const parsed = stornoBatchSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: "Dati non validi", details: parsed.error.flatten() });
+    }
+    const operator = getActiveStaffById(app.edgeDb, parsed.data.operatorId);
+    if (!operator) return reply.status(401).send({ error: "Operatore non valido" });
+
+    const stornoBy = parsed.data.operatorName.trim();
+    const resolveCenter = createWorkCenterResolver(app.edgeDb);
+    const voided: Array<{ orderId: string; lineId: string; quantity: number }> = [];
+    const skipped: Array<{ lineId: string; name?: string; error: string }> = [];
+    const toPrint = new Map<string, { tableLabel: string; items: Array<{ name: string; quantity: number }>; order: TableOrder }>();
+    const printWarnings: string[] = [];
+
+    for (const target of parsed.data.lines) {
+      const order = getOrder(target.orderId);
+      const line = order?.lines.find((l) => l.id === target.lineId);
+      if (!order || !line) {
+        skipped.push({ lineId: target.lineId, error: "Riga non trovata" });
+        continue;
+      }
+      const qty = line.quantity - (line.voidedQuantity ?? 0);
+      const result = stornoLine(order.id, line.id, qty);
+      if (!result.ok) {
+        skipped.push({ lineId: line.id, name: line.name, error: result.error ?? "Storno non riuscito" });
+        continue;
+      }
+      const done = await printVoidedLine(app, {
+        order,
+        line,
+        quantity: qty,
+        stornoBy,
+        staffId: operator.id,
+        skipPrint: true,
+      });
+      voided.push({ orderId: order.id, lineId: line.id, quantity: qty });
+      if (!done.neverReachedKitchen) {
+        const center = resolveCenter(line.productId);
+        const entry = toPrint.get(center) ?? {
+          tableLabel: resolveOrderTableLabel(app.edgeDb, order.tableId),
+          items: [],
+          order,
+        };
+        entry.items.push({ name: line.name, quantity: qty });
+        toPrint.set(center, entry);
+      }
+    }
+
+    const printerList = app.edgeDb.select().from(printers).all();
+    const printResults: PrintResult[] = [];
+    for (const [center, entry] of toPrint) {
+      const printer =
+        printerList.find((p) => p.workCenter === center && p.enabled) ??
+        printerList.find((p) => p.workCenter === "CUCINA");
+      const payload = buildCancelTicket({
+        tableLabel: entry.tableLabel,
+        itemName: "",
+        quantity: 0,
+        items: entry.items,
+        operatorName: entry.order.operatorName,
+        authorizedBy: stornoBy,
+      });
+      const result = await printQueued(app.edgeDb, {
+        kind: "ANNULLO",
+        tableLabel: entry.tableLabel,
+        printerId: printer?.id ?? "printer-cucina",
+        label: `storno-batch-${randomUUID()}`,
+        payload,
+      });
+      printResults.push(result);
+      printWarnings.push(...reportPrintFailures(app.edgeDb, "ANNULLO", entry.tableLabel, [result]));
+    }
+
+    if (voided.length === 0) {
+      return reply.status(400).send({ error: skipped[0]?.error ?? "Nessun piatto stornato", skipped });
+    }
+    return { ok: true, voided, skipped, printResults, printWarnings };
   });
 
   /**

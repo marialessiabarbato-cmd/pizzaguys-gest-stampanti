@@ -29,11 +29,11 @@ export function DiscountModal({
   const setPercent = (value: number) => setPercentText(String(value).replace(".", ","));
   const [needsPin, setNeedsPin] = useState(false);
 
-  const fallbackPresets = FALLBACK_PRESETS.filter((p) => p <= maxPercent);
+  const fallbackPresets = [...FALLBACK_PRESETS.filter((p) => p <= maxPercent), ...(FALLBACK_PRESETS.includes(100) ? [] : [100])];
 
   const handleApply = () => {
-    if (!Number.isFinite(percent) || percent <= 0 || percent > maxPercent) return;
-    if (percent > pinThreshold) {
+    if (!Number.isFinite(percent) || percent <= 0 || (percent > maxPercent && percent < 100) || percent > 100) return;
+    if (percent > pinThreshold || percent >= 100) {
       setNeedsPin(true);
       return;
     }

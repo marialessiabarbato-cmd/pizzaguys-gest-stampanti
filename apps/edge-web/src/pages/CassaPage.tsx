@@ -347,6 +347,7 @@ export function CassaPage({
   const [guestsModalError, setGuestsModalError] = useState("");
   const [venueCapacityWarning, setVenueCapacityWarning] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const payInFlightRef = useRef(false);
   const tablesRef = useRef(tables);
   const pendingUnlockTableRef = useRef(pendingUnlockTable);
   const pendingUnlockActionRef = useRef(pendingUnlockAction);
@@ -1188,6 +1189,27 @@ export function CassaPage({
     }
   };
 
+  /** "N conti analitici + il resto alla romana": le quote dividono quello che resta da pagare. */
+  const handleStartRomanRest = async (shares: number) => {
+    if (!selectedTable || !bill) return;
+    setLoading(true);
+    setMessage("");
+    try {
+      const result = await edgeApi<{ bill: TableBill }>(
+        `/api/pos/tables/${selectedTable.id}/split/roman`,
+        { method: "POST", body: JSON.stringify({ shares }) },
+      );
+      setBill(result.bill);
+      setPayPrepareOpen(false);
+      loadTables();
+      setMessage(`Resto diviso alla romana in ${shares} quote`);
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : "Errore split");
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const handleDiscountApply = async (percent: number, managerPin?: string) => {
     if (!selectedTable || !discountLine) return;
     setDiscountError("");
@@ -1326,9 +1348,11 @@ export function CassaPage({
   const isAnalyticPay = Boolean(analyticCheckId && analyticCheck && !analyticCheck.paid);
   const hasAnalyticSplit = Boolean(bill?.analyticSplit);
   const hasActiveSplitUi = Boolean(bill?.romanSplit || hasAnalyticSplit);
+  // Con il resto alla romana in corso si può annullare solo quello, finché non è stata incassata una quota.
   const splitAlreadyPaid = Boolean(
-    (bill?.romanSplit && bill.romanSplit.paidShares > 0) ||
-      bill?.analyticSplit?.checks.some((c) => c.paid),
+    bill?.romanSplit
+      ? bill.romanSplit.paidShares > 0
+      : bill?.analyticSplit?.checks.some((c) => c.paid),
   );
 
   const openPayment = (requestId?: string, checkId?: string) => {
@@ -1362,6 +1386,8 @@ export function CassaPage({
 
   const handlePay = async () => {
     if (!selectedTable || !bill || !operator) return;
+    // Doppio tocco: lo stato "loading" arriva dopo, il ref subito.
+    if (payInFlightRef.current) return;
     const amount = payAmount;
 
     let paymentBody: Record<string, unknown> = {
@@ -1375,7 +1401,10 @@ export function CassaPage({
       fullMealReceipt: documentType === "INVOICE" && fullMealReceipt,
     };
 
-    if (paymentMethod === "MEAL_VOUCHER") {
+    if (amount <= 0) {
+      // Conto azzerato (sconto 100%): nessun incasso, documento di omaggio.
+      paymentBody.paymentMethod = "OTHER";
+    } else if (paymentMethod === "MEAL_VOUCHER") {
       const voucher = parsePaymentAmount(mealVoucherAmount);
       if (voucher <= 0 || voucher > amount + 0.001) {
         setPaymentError("Importo buono non valido");
@@ -1427,6 +1456,7 @@ export function CassaPage({
       paymentBody.paymentMethod = paymentMethod;
     }
 
+    payInFlightRef.current = true;
     setLoading(true);
     setMessage("");
     setPaymentError("");
@@ -1493,6 +1523,7 @@ export function CassaPage({
     } catch (err) {
       setPaymentError(err instanceof Error ? err.message : "Errore pagamento");
     } finally {
+      payInFlightRef.current = false;
       setLoading(false);
     }
   };
@@ -2332,11 +2363,13 @@ export function CassaPage({
                       </Button>
                     )}
                   </div>
-                ) : hasAnalyticSplit ? (
+                ) : hasAnalyticSplit && !bill.romanSplit ? (
                   <AnalyticSplitPanel
                     bill={bill}
                     onUpdated={() => selectedTable && void loadBill(selectedTable.id)}
                     onPayCheck={(checkId) => openPayment(undefined, checkId)}
+                    onPayRest={() => setPayPrepareOpen(true)}
+                    onRomanRest={(shares) => void handleStartRomanRest(shares)}
                   />
                 ) : (
                   <ul className="space-y-2">
@@ -2394,7 +2427,7 @@ export function CassaPage({
                   >
                     Preconto
                   </Button>
-                  {!hasAnalyticSplit ? (
+                  {!hasAnalyticSplit || bill.romanSplit ? (
                     <Button
                       className="min-h-14 text-lg"
                       disabled={loading || bill.lines.length === 0 || cashClosed}
@@ -2507,6 +2540,7 @@ export function CassaPage({
                           setPayPrepareOpen(false);
                           openPayment(undefined, checkId);
                         }}
+                        onRomanRest={(shares) => void handleStartRomanRest(shares)}
                       />
                     </section>
                   </div>

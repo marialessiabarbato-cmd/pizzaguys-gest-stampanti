@@ -140,8 +140,38 @@ describe("layout comanda reparto", () => {
     expect(text).toContain("\x1dB\x01 TAVOLO 18 \n\x1dB\x00");
   });
 
-  it("stampa gli articoli in doppia altezza e i dettagli in font normale", () => {
-    expect(buf.toString("latin1")).toContain("\x1d!\x011 x RAFFO GREZZA 0,5\n\x1d!\x00");
+  it("stampa gli articoli in doppia altezza e larghezza", () => {
+    expect(buf.toString("latin1")).toContain("\x1d!\x111 x RAFFO GREZZA 0,5\n\x1d!\x00");
+  });
+
+  it("il numero del tavolo è in triplo se entra in 16 colonne", () => {
+    expect(buf.toString("latin1")).toContain("\x1d!\x22\x1dB\x01 TAVOLO 18 \n\x1dB\x00");
+  });
+
+  it("varianti e note sono in doppia altezza (48 colonne)", () => {
+    const withNotes = buildKitchenTicket({
+      workCenter: "Pizzeria",
+      tableLabel: "T2",
+      guests: 2,
+      operatorName: "Mario",
+      lines: [{ name: "Margherita", quantity: 1, variants: ["NO Basilico"], notes: "ben cotta" }],
+    });
+    expect(withNotes.toString("latin1")).toContain("\x1d!\x01  NO Basilico\n  NOTA: ben cotta\n\x1d!\x00");
+  });
+
+  it("un nome lungo va a capo a 24 colonne con rientro", () => {
+    const long = buildKitchenTicket({
+      workCenter: "Cucina",
+      tableLabel: "T2",
+      guests: 2,
+      operatorName: "Mario",
+      lines: [{ name: "Spaghetti alla chitarra con vongole veraci e pomodorini", quantity: 2 }],
+    });
+    const rows = stripEscPos(long)
+      .split("\n")
+      .filter((r) => r.startsWith("2 x ") || r.startsWith("    "));
+    expect(rows.length).toBeGreaterThan(1);
+    expect(rows.every((r) => r.length <= 24)).toBe(true);
   });
 
   it("chiude con data/ora e Fine Comanda a tutta larghezza", () => {

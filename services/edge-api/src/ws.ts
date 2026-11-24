@@ -9,7 +9,6 @@ import { executeTablePayment } from "./lib/payment.js";
 import {
   createPaymentRequest,
   getKdsSnapshot,
-  getAnalyticSplit,
   getPaymentRequest,
   getRomanSplit,
   getTableRuntime,
@@ -275,14 +274,13 @@ export function registerWebSocket(app: FastifyInstance, _clients: Set<WsClient>)
               .where(eq(tables.id, request.tableId))
               .get();
             const roman = getRomanSplit(request.tableId);
-            const analytic = getAnalyticSplit(request.tableId);
             const result = await executeTablePayment({
               edgeDb: app.edgeDb,
               tableId: request.tableId,
               locationId: state?.locationId ?? "unknown",
               paymentMethod: payload.paymentMethod,
               amountReceived: payload.amountReceived,
-              splitMode: analytic ? "ANALYTIC" : roman ? "ROMAN" : "FULL",
+              splitMode: roman ? "ROMAN" : "FULL",
               paymentRequestId: payload.requestId,
               operatorId: payload.operatorId,
               operatorName: payload.operatorName,
@@ -316,14 +314,13 @@ export function registerWebSocket(app: FastifyInstance, _clients: Set<WsClient>)
               .where(eq(tables.id, payload.tableId))
               .get();
             const roman = getRomanSplit(payload.tableId);
-            const analytic = getAnalyticSplit(payload.tableId);
             const result = await executeTablePayment({
               edgeDb: app.edgeDb,
               tableId: payload.tableId,
               locationId: state?.locationId ?? "unknown",
               paymentMethod: payload.paymentMethod,
               amountReceived: payload.amountReceived,
-              splitMode: analytic ? "ANALYTIC" : roman ? "ROMAN" : "FULL",
+              splitMode: roman ? "ROMAN" : "FULL",
               operatorId: payload.operatorId ?? "ws",
               operatorName: payload.operatorName ?? "Cassa",
               tableLabel: fiscalTable?.label ?? payload.tableId,

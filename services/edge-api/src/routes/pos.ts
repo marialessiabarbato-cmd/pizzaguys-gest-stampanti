@@ -211,11 +211,13 @@ export async function posRoutes(app: FastifyInstance) {
     const maxDiscount = settings?.maxDiscountPercent ?? 20;
     const pinThreshold = settings?.pinDiscountThresholdPercent ?? DEFAULT_PIN_DISCOUNT_THRESHOLD;
 
-    if (parsed.data.discountPercent > maxDiscount) {
+    // 100% = omaggio: sempre ammesso, ma solo con PIN responsabile.
+    const isFullDiscount = parsed.data.discountPercent >= 100;
+    if (parsed.data.discountPercent > maxDiscount && !isFullDiscount) {
       return reply.status(400).send({ error: `Sconto massimo ${maxDiscount}%` });
     }
 
-    const needsPin = parsed.data.discountPercent > pinThreshold;
+    const needsPin = parsed.data.discountPercent > pinThreshold || isFullDiscount;
     let authorizedBy: string | undefined;
 
     if (needsPin) {
@@ -278,11 +280,12 @@ export async function posRoutes(app: FastifyInstance) {
     const maxDiscount = settings?.maxDiscountPercent ?? 20;
     const pinThreshold = settings?.pinDiscountThresholdPercent ?? DEFAULT_PIN_DISCOUNT_THRESHOLD;
 
-    if (parsed.data.percent > maxDiscount) {
+    const isFullDiscount = parsed.data.percent >= 100;
+    if (parsed.data.percent > maxDiscount && !isFullDiscount) {
       return reply.status(400).send({ error: `Sconto massimo ${maxDiscount}%` });
     }
 
-    const needsPin = parsed.data.percent > pinThreshold;
+    const needsPin = parsed.data.percent > pinThreshold || isFullDiscount;
     let authorizedBy: string | undefined;
 
     if (needsPin) {
@@ -411,8 +414,21 @@ export async function posRoutes(app: FastifyInstance) {
       return reply.status(400).send({ error: "Nessuna voce da dividere" });
     }
 
-    if (hasActiveSplit(req.params.id)) {
-      return reply.status(409).send({ error: "Split già attivo su questo tavolo" });
+    // "N conti analitici + il resto alla romana": ammesso solo quando ogni conto con righe è già
+    // stato incassato; le quote dividono il resto (coperti rimasti compresi).
+    const analyticNow = getAnalyticSplit(req.params.id);
+    const analyticBlocksRoman =
+      analyticNow != null &&
+      analyticNow.checks.some((c) => !c.paid && c.lineIds.length > 0);
+    if (getRomanSplit(req.params.id) || analyticBlocksRoman) {
+      return reply.status(409).send({
+        error: analyticBlocksRoman
+          ? "Incassa prima i conti analitici già composti, poi dividi il resto alla romana"
+          : "Split già attivo su questo tavolo",
+      });
+    }
+    if (bill.total <= 0) {
+      return reply.status(400).send({ error: "Nessun importo da dividere" });
     }
 
     const split = startRomanSplit(req.params.id, parsed.data.shares, bill.total);
@@ -449,7 +465,11 @@ export async function posRoutes(app: FastifyInstance) {
 
     if (parsed.data.checks) {
       const seen = new Set<string>();
+      const paidCheckIds = new Set(
+        (getAnalyticSplit(req.params.id)?.checks ?? []).filter((c) => c.paid).map((c) => c.id),
+      );
       for (const check of parsed.data.checks) {
+        if (paidCheckIds.has(check.id)) continue; // conto già incassato: non si tocca
         for (const lineId of check.lineIds) {
           if (!lineIds.has(lineId)) {
             return reply.status(400).send({ error: `Riga ${lineId} non valida` });
@@ -467,7 +487,6 @@ export async function posRoutes(app: FastifyInstance) {
           return reply.status(409).send({ error: "Altro split già attivo" });
         }
         split = startAnalyticSplit(req.params.id, parsed.data.checks.length);
-        broadcastTableStatus(req.params.id, "SPLIT_IN_PROGRESS");
       }
 
       const result = updateAnalyticSplit(req.params.id, parsed.data.checks);
@@ -485,7 +504,6 @@ export async function posRoutes(app: FastifyInstance) {
     }
 
     startAnalyticSplit(req.params.id, checkCount);
-    broadcastTableStatus(req.params.id, "SPLIT_IN_PROGRESS");
 
     return {
       ok: true,
@@ -576,11 +594,6 @@ export async function posRoutes(app: FastifyInstance) {
         error: "Split romano attivo — paga le quote singolarmente",
       });
     }
-    if (analytic && splitMode === "FULL") {
-      return reply.status(400).send({
-        error: "Split analitico attivo — paga i singoli conti",
-      });
-    }
     if (splitMode === "ANALYTIC" && !parsed.data.checkId) {
       return reply.status(400).send({ error: "checkId obbligatorio per split analitico" });
     }
@@ -620,7 +633,11 @@ export async function posRoutes(app: FastifyInstance) {
       receiptPath: result.receiptPath,
       change: result.change,
       tableId: req.params.id,
-      status: result.tableFreed ? ("FREE" as const) : ("SPLIT_IN_PROGRESS" as const),
+      status: result.tableFreed
+        ? ("FREE" as const)
+        : getTableRuntime(req.params.id).status === "SPLIT_IN_PROGRESS"
+          ? ("SPLIT_IN_PROGRESS" as const)
+          : ("OCCUPIED" as const),
       romanSplitComplete: result.romanSplitComplete,
       analyticSplitComplete: result.analyticSplitComplete,
       paidShares: result.paidShares,

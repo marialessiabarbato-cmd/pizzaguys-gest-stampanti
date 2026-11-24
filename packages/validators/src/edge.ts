@@ -141,6 +141,16 @@ export const stornoLineSchema = z.object({
   quantity: z.number().int().positive().optional(),
 });
 
+/** Storno di più righe già inviate in un colpo solo (quantità: tutto il residuo di ogni riga). */
+export const stornoBatchSchema = z.object({
+  lines: z
+    .array(z.object({ orderId: z.string().min(1), lineId: z.string().uuid() }))
+    .min(1)
+    .max(100),
+  operatorId: z.string().min(1),
+  operatorName: z.string().min(1),
+});
+
 export const setLinePriceSchema = z.object({
   tableId: z.string().min(1),
   lineId: z.string().uuid(),
