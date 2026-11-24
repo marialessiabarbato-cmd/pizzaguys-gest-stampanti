@@ -193,6 +193,15 @@ export function ComandaWorkspace({
     };
   }, [lastAdded]);
 
+  // Riga sparita (spedita, eliminata, deselezionata altrove): il pannello si chiude e
+  // non si riapre da solo alla prossima aggiunta dal menu.
+  // Va prima del return "Caricamento menu…": gli hook devono essere sempre gli stessi a ogni render.
+  const hasSelection =
+    cart.some((l) => l.lineId === selectedLineId) || submittedLines.some((l) => l.lineId === selectedSubmittedId);
+  useEffect(() => {
+    if (!hasSelection) setLineSheetOpen(false);
+  }, [hasSelection]);
+
   if (!menu) {
     return (
       <div className="flex min-h-0 flex-1 items-center justify-center p-6 text-sm text-[hsl(var(--pg-muted-foreground))]">
@@ -228,12 +237,6 @@ export function ComandaWorkspace({
     table.status !== "FREE" &&
     table.status !== "SPLIT_IN_PROGRESS" &&
     (cart.length > 0 || submittedLines.length > 0);
-  const hasSelection = !!selectedLine || !!selectedSubmitted;
-  // Riga sparita (spedita, eliminata, deselezionata altrove): il pannello si chiude e
-  // non si riapre da solo alla prossima aggiunta dal menu.
-  useEffect(() => {
-    if (!hasSelection) setLineSheetOpen(false);
-  }, [hasSelection]);
   const selectedProduct = selectedLine ? c.products.find((p) => p.id === selectedLine.productId) : undefined;
   const selectedLineHasVariants = selectedProduct
     ? variantsForProduct(selectedProduct, menu.variantGroups ?? []).length > 0
