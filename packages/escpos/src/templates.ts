@@ -266,6 +266,13 @@ export interface CancelTicketParams {
 }
 
 export function buildCancelTicket(params: CancelTicketParams): Buffer {
+  const items =
+    params.items && params.items.length > 0
+      ? params.items
+      : [{ name: params.itemName, quantity: params.quantity }];
+  // Stesso trattamento della comanda: titolo e tavolo in negativo, piatti in doppia
+  // larghezza e altezza, tutte le altre righe in doppia altezza.
+  const tableText = ` TAVOLO ${params.tableLabel} `;
   return concatBuffers(
     CMD_INIT,
     CMD_ALIGN_CENTER,
@@ -273,18 +280,25 @@ export function buildCancelTicket(params: CancelTicketParams): Buffer {
     CMD_REVERSE_ON,
     textLine("=== ANNULLO PIATTO ==="),
     CMD_REVERSE_OFF,
+    tableText.length <= DOUBLE_WIDTH_COLUMNS - 2 ? CMD_TRIPLE_SIZE : CMD_DOUBLE_SIZE,
+    CMD_REVERSE_ON,
+    textLine(tableText),
+    CMD_REVERSE_OFF,
     CMD_NORMAL_SIZE,
     CMD_ALIGN_LEFT,
-    textLine(`Tavolo: ${params.tableLabel}`),
-    CMD_DOUBLE_HEIGHT,
-    ...(params.items && params.items.length > 0
-      ? params.items.map((item) => textLine(`Qty: ${item.quantity} - ${item.name}`))
-      : [textLine(`Qty: ${params.quantity} - ${params.itemName}`)]),
+    separatorLine(),
+    CMD_DOUBLE_SIZE,
+    ...items.flatMap((item) =>
+      wrappedLines(item.name.toLocaleUpperCase("it-IT"), `${item.quantity} x `, DOUBLE_WIDTH_COLUMNS),
+    ),
     CMD_NORMAL_SIZE,
+    separatorLine(),
+    CMD_DOUBLE_HEIGHT,
     textLine(`Ora: ${new Date().toLocaleString("it-IT")}`),
     textLine(`Operatore: ${params.operatorName}`),
     textLine(`Autorizzato: ${params.authorizedBy}`),
     textLine("*** VERIFICARE CON LA SALA ***"),
+    CMD_NORMAL_SIZE,
     CMD_CUT,
   );
 }

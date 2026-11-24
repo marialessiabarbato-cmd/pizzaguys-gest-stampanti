@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { stripEscPos } from "./commands.js";
 import {
   buildCallCourseTicket,
+  buildCancelTicket,
   buildCashSessionReportTicket,
   buildGeneralTicket,
   buildKitchenTicket,
@@ -257,5 +258,37 @@ describe("a capo a 48 colonne (T8)", () => {
     const long = wrapWithIndent("X".repeat(60), "1 x ");
     expect(long.every((r) => r.length <= 48)).toBe(true);
     expect(long.join("").replace(/[ 1x]/g, "")).toHaveLength(60);
+  });
+});
+
+describe("ticket annullo piatto", () => {
+  const base = { tableLabel: "T4", operatorName: "Mario", authorizedBy: "Mario" };
+
+  it("tavolo in triplo e piatti in doppia larghezza/altezza come la comanda", () => {
+    const buf = buildCancelTicket({ ...base, itemName: "Margherita", quantity: 2 });
+    expect(buf.includes(Buffer.from([0x1d, 0x21, 0x22]))).toBe(true); // GS ! 0x22: triplo (tavolo)
+    expect(buf.includes(Buffer.from([0x1d, 0x21, 0x11]))).toBe(true); // GS ! 0x11: doppio
+    expect(buf.includes(Buffer.from([0x1d, 0x21, 0x01]))).toBe(true); // GS ! 0x01: righe di servizio
+    const text = stripEscPos(buf);
+    expect(text).toContain("ANNULLO PIATTO");
+    expect(text).toContain("TAVOLO T4");
+    expect(text).toContain("2 x MARGHERITA");
+  });
+
+  it("storno multiplo: tutti i piatti sullo stesso ticket e nome lungo a capo su 24 colonne", () => {
+    const buf = buildCancelTicket({
+      ...base,
+      itemName: "",
+      quantity: 0,
+      items: [
+        { name: "Pizza Uno", quantity: 1 },
+        { name: "Pizza con nome molto lungo da andare a capo", quantity: 3 },
+      ],
+    });
+    const rows = stripEscPos(buf).split("\n");
+    expect(rows).toContain("1 x PIZZA UNO");
+    const longRows = rows.filter((r) => /NOME|LUNGO|CAPO|ANDARE/.test(r));
+    expect(longRows.length).toBeGreaterThan(1);
+    expect(longRows.every((r) => r.length <= 24)).toBe(true);
   });
 });
