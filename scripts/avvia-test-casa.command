@@ -3,7 +3,7 @@
 # e avvia l'ambiente di sviluppo. NON cancella dati (niente --reset-edge).
 #
 #   1. Docker acceso (lo avvia se serve)
-#   2. alias di rete sull'adattatore "USB 10/100 LAN" (chiede la password del Mac) e prova di
+#   2. alias di rete sull'adattatore Ethernet USB attivo (chiede la password del Mac) e prova di
 #      connessione alla stampante
 #   3. ricompila il pacchetto di stampa (ticket comanda/annullo)
 #   4. avvia Cloud, Edge, cassa e palmare (scripts/dev-up.sh --log)
@@ -51,21 +51,30 @@ ok "Docker attivo"
 
 # ── 2. Rete della stampante ──────────────────────────────────────────────────
 step "Rete stampante ($PRINTER_IP:$PRINTER_PORT)"
-DEV=$(networksetup -listallhardwareports 2>/dev/null | awk '/Hardware Port: USB 10\/100 LAN/ {f=1; next} f && /Device:/ {print $2; exit}')
-if [[ -z "${DEV:-}" ]]; then
-  warn "Adattatore \"USB 10/100 LAN\" non trovato: controlla che sia collegato al Mac."
+# Adattatori Ethernet USB (nomi diversi a seconda del modello: "USB 10/100 LAN", "USB 10/100/1000 LAN"…):
+# l'alias va sull'adattatore ATTIVO, quello con il cavo collegato.
+DEVS=$(networksetup -listallhardwareports 2>/dev/null | awk '/Hardware Port: .*(USB|Ethernet|LAN)/ {f=1; next} /Hardware Port:/ {f=0} f && /Device:/ {print $2}')
+ACTIVE_DEVS=""
+for d in $DEVS; do
+  if ifconfig "$d" 2>/dev/null | grep -q "status: active"; then ACTIVE_DEVS="$ACTIVE_DEVS $d"; fi
+done
+if [[ -z "${ACTIVE_DEVS// /}" ]]; then
+  warn "Nessun adattatore Ethernet attivo trovato: controlla che sia collegato e con il cavo inserito."
+  warn "Adattatori visti: ${DEVS:-nessuno}"
 else
-  ok "Adattatore: $DEV"
-  if ifconfig "$DEV" 2>/dev/null | grep -q "inet $MAC_ALIAS_IP "; then
-    ok "Alias $MAC_ALIAS_IP già presente"
-  else
-    echo "  Imposto l'alias di rete (serve la password del Mac)…"
-    if sudo ifconfig "$DEV" alias "$MAC_ALIAS_IP" 255.255.255.0; then
-      ok "Alias $MAC_ALIAS_IP impostato su $DEV"
+  for DEV in $ACTIVE_DEVS; do
+    ok "Adattatore attivo: $DEV"
+    if ifconfig "$DEV" 2>/dev/null | grep -q "inet $MAC_ALIAS_IP "; then
+      ok "Alias $MAC_ALIAS_IP già presente su $DEV"
     else
-      warn "Alias non impostato (password errata?)."
+      echo "  Imposto l'alias di rete su $DEV (serve la password del Mac)…"
+      if sudo ifconfig "$DEV" alias "$MAC_ALIAS_IP" 255.255.255.0; then
+        ok "Alias $MAC_ALIAS_IP impostato su $DEV"
+      else
+        warn "Alias non impostato su $DEV (password errata?)."
+      fi
     fi
-  fi
+  done
 fi
 PRINTER_OK=0
 for _ in 1 2 3; do
