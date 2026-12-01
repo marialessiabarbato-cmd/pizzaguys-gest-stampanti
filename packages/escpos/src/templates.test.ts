@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { stripEscPos } from "./commands.js";
+import { CMD_LINE_GAP, stripEscPos } from "./commands.js";
 import {
   buildCallCourseTicket,
   buildCancelTicket,
@@ -142,7 +142,8 @@ describe("layout comanda reparto", () => {
   });
 
   it("stampa gli articoli in doppia altezza e larghezza", () => {
-    expect(buf.toString("latin1")).toContain("\x1d!\x111 x RAFFO GREZZA 0,5\n\x1d!\x00");
+    const gap = CMD_LINE_GAP.toString("latin1");
+    expect(buf.toString("latin1")).toContain(`\x1d!\x111 x RAFFO GREZZA 0,5\n${gap}\x1d!\x00`);
   });
 
   it("il numero del tavolo è in triplo se entra in 16 colonne", () => {
@@ -157,7 +158,10 @@ describe("layout comanda reparto", () => {
       operatorName: "Mario",
       lines: [{ name: "Margherita", quantity: 1, variants: ["NO Basilico"], notes: "ben cotta" }],
     });
-    expect(withNotes.toString("latin1")).toContain("\x1d!\x01  NO Basilico\n  NOTA: ben cotta\n\x1d!\x00");
+    const gap = CMD_LINE_GAP.toString("latin1");
+    expect(withNotes.toString("latin1")).toContain(
+      `\x1d!\x01  NO Basilico\n${gap}  NOTA: ben cotta\n${gap}\x1d!\x00`,
+    );
   });
 
   it("un nome lungo va a capo a 24 colonne con rientro", () => {
