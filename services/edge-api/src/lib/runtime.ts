@@ -140,6 +140,64 @@ export interface AnalyticSplit {
   paidLineIds?: string[];
 }
 
+/**
+ * Incasso con esito fiscale incerto (l'RT non ha risposto): lo scontrino potrebbe essere uscito.
+ * Il tavolo resta bloccato per nuovi incassi finché un responsabile non controlla l'RT.
+ */
+export interface PendingReceipt {
+  id: string;
+  tableId: string;
+  tableLabel?: string;
+  /** Importo che l'incasso doveva registrare. */
+  amount: number;
+  /** Riferimento del documento inviato all'RT (es. "RT-HUBBI_…"). */
+  rtRef: string;
+  splitMode?: "FULL" | "ROMAN" | "ANALYTIC";
+  checkId?: string;
+  createdAt: string;
+  reason: string;
+  /** Un responsabile ha verificato sull'RT che lo scontrino è uscito: l'incasso si può completare senza riemetterlo. */
+  confirmedIssued?: boolean;
+  confirmedBy?: string;
+  /** Numero del documento letto sull'RT, se indicato. */
+  rtDocumentNumber?: string;
+}
+
+const pendingReceipts = new Map<string, PendingReceipt>();
+
+export function setPendingReceipt(pending: PendingReceipt): void {
+  pendingReceipts.set(pending.tableId, pending);
+}
+
+export function getPendingReceipt(tableId: string): PendingReceipt | undefined {
+  return pendingReceipts.get(tableId);
+}
+
+export function listPendingReceipts(): PendingReceipt[] {
+  return [...pendingReceipts.values()];
+}
+
+export function clearPendingReceipt(tableId: string): boolean {
+  return pendingReceipts.delete(tableId);
+}
+
+export function confirmPendingReceiptIssued(
+  tableId: string,
+  by: string,
+  rtDocumentNumber?: string,
+): PendingReceipt | undefined {
+  const pending = pendingReceipts.get(tableId);
+  if (!pending) return undefined;
+  const updated: PendingReceipt = {
+    ...pending,
+    confirmedIssued: true,
+    confirmedBy: by,
+    rtDocumentNumber: rtDocumentNumber || undefined,
+  };
+  pendingReceipts.set(tableId, updated);
+  return updated;
+}
+
 const tableRuntime = new Map<string, TableRuntime>();
 const orders = new Map<string, TableOrder>();
 const kdsTickets = new Map<string, KdsTicket>();
@@ -1379,6 +1437,7 @@ export interface RuntimeSnapshot {
   romanSplits: [string, RomanSplit][];
   analyticSplits: [string, AnalyticSplit][];
   paymentRequests: [string, PaymentRequest][];
+  pendingReceipts?: [string, PendingReceipt][];
 }
 
 export function exportRuntimeState(): RuntimeSnapshot {
@@ -1390,6 +1449,7 @@ export function exportRuntimeState(): RuntimeSnapshot {
     romanSplits: [...romanSplits.entries()],
     analyticSplits: [...analyticSplits.entries()],
     paymentRequests: [...paymentRequests.entries()],
+    pendingReceipts: [...pendingReceipts.entries()],
   };
 }
 
@@ -1409,6 +1469,7 @@ export function importRuntimeState(snapshot: Partial<RuntimeSnapshot>): { releas
   refill(romanSplits, snapshot.romanSplits);
   refill(analyticSplits, snapshot.analyticSplits);
   refill(paymentRequests, snapshot.paymentRequests);
+  refill(pendingReceipts, snapshot.pendingReceipts);
   kdsCancellations.length = 0;
   kdsCancellations.push(...(snapshot.kdsCancellations ?? []));
   discountTokens.clear();

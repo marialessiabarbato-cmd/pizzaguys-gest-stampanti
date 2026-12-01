@@ -1,5 +1,5 @@
 import { createMockReceipt } from "@pizzaguys/fiscal";
-import type { FiscalOrderInput, ReceiptResult, ZReportResult } from "../types.js";
+import type { FiscalOrderInput, ReceiptResult, VoidReceiptResult, ZReportResult } from "../types.js";
 import { FolderTransport, type FolderTransportConfig } from "./folder-transport.js";
 import { describeFailure } from "./response.js";
 import { buildReceiptDocument, DEFAULT_SF20_CONFIG, Sf20BuildError, type Sf20Config } from "./sf20.js";
@@ -48,6 +48,8 @@ export class AxonFpidFiscal {
     if (result.kind === "timeout") {
       return {
         success: false,
+        uncertain: true,
+        pendingRef: `RT-${result.fileId}`,
         error:
           `Nessuna risposta dalla stampante fiscale (documento ${result.fileId}). ` +
           "NON ripetere l'incasso prima di aver controllato sull'RT se lo scontrino è uscito.",
@@ -68,6 +70,21 @@ export class AxonFpidFiscal {
       paymentSplits: order.paymentSplits,
     });
     return { success: true, receipt: { ...receipt, id: `RT-${result.fileId}` } };
+  }
+
+  /**
+   * Annullo/reso: il comando SF20 vero non è ancora noto (serve il protocollo di Micrelec/A.P.esse
+   * o il traffico di Zucchetti), quindi non si invia nulla all'RT. Il documento va annullato dal
+   * pannello dell'RT e il numero del documento di annullo si registra a mano in HuBbì.
+   */
+  async voidReceipt(): Promise<VoidReceiptResult> {
+    return {
+      success: false,
+      unsupported: true,
+      error:
+        "Annullo automatico sull'RT non ancora abilitato: annulla lo scontrino dal pannello dell'RT " +
+        "e inserisci qui il numero del documento di annullo",
+    };
   }
 
   async emitZReport(): Promise<ZReportResult> {

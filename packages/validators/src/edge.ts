@@ -198,6 +198,8 @@ export const payTableSchema = z
     documentType: z.enum(["RECEIPT", "INVOICE", "TRAINING"]).default("RECEIPT"),
     invoiceCustomer: invoiceCustomerSchema.optional(),
     fullMealReceipt: z.boolean().optional().default(false),
+    /** Completa un incasso il cui scontrino è già uscito sull'RT (confermato da un responsabile). */
+    resumePendingId: z.string().uuid().optional(),
   })
   .superRefine((data, ctx) => {
     if (!data.paymentMethod && !data.paymentSplits?.length) {

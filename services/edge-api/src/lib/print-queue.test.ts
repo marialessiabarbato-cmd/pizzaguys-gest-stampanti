@@ -44,6 +44,9 @@ class FakeBridge implements HardwareBridge {
   async emitReceipt() {
     return { success: true };
   }
+  async voidReceipt() {
+    return { success: true, voidDocumentId: "ANNULLO-TEST" };
+  }
   async emitZReport() {
     return { success: true, zNumber: 1 };
   }

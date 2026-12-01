@@ -8,6 +8,7 @@ import type {
   HardwareBridgeConfig,
   PrintResult,
   ReceiptResult,
+  VoidReceiptResult,
   ZReportResult,
 } from "./types.js";
 
@@ -52,6 +53,10 @@ export class MockHardwareBridge implements HardwareBridge {
       paymentSplits: order.paymentSplits,
     });
     return { success: true, receipt };
+  }
+
+  async voidReceipt(receiptId: string, _reason?: string): Promise<VoidReceiptResult> {
+    return { success: true, voidDocumentId: `ANNULLO-${receiptId.slice(-8).toUpperCase()}` };
   }
 
   async emitZReport(): Promise<ZReportResult> {

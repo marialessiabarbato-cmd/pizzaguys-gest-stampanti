@@ -14,6 +14,7 @@ import type {
   PrintResult,
   PrintTarget,
   ReceiptResult,
+  VoidReceiptResult,
   ZReportResult,
 } from "./types.js";
 
@@ -137,6 +138,10 @@ export class NetworkHardwareBridge implements HardwareBridge {
 
   emitReceipt(order: FiscalOrderInput): Promise<ReceiptResult> {
     return this.fallback.emitReceipt(order);
+  }
+
+  voidReceipt(receiptId: string, reason?: string): Promise<VoidReceiptResult> {
+    return this.fallback.voidReceipt(receiptId, reason);
   }
 
   emitZReport(): Promise<ZReportResult> {

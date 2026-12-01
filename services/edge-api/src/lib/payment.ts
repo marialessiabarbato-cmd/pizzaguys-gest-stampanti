@@ -29,15 +29,18 @@ import {
   serviceTypeLabel,
 } from "./fiscal-document-archive.js";
 import {
+  clearPendingReceipt,
   clearRomanSplit,
   clearTableOrders,
   completePaymentRequest,
   getAnalyticSplit,
   getOrderByTable,
+  getPendingReceipt,
   getRomanSplit,
   getSubmittedOrdersByTable,
   markAnalyticCheckPaid,
   recordRomanSharePaid,
+  setPendingReceipt,
   setTableFree,
   setTableOperational,
 } from "./runtime.js";
@@ -118,6 +121,11 @@ export interface ExecutePaymentParams {
   tableLabel: string;
   isVirtual?: boolean;
   virtualType?: string | null;
+  /**
+   * Completa un incasso il cui scontrino è già uscito sull'RT (esito prima incerto, poi confermato
+   * da un responsabile): non riemette lo scontrino, registra solo l'incasso.
+   */
+  resumePendingId?: string;
 }
 
 export interface ExecutePaymentResult {
@@ -188,6 +196,11 @@ function normalizePaymentSplits(
   };
 }
 
+/** Annulla un documento sull'RT. Sul dispositivo vero può non essere abilitato: vedi `unsupported`. */
+export function voidReceiptOnRt(receiptId: string, reason?: string) {
+  return hardware.voidReceipt(receiptId, reason);
+}
+
 /** Tavoli con un incasso in corso: un secondo colpo sullo stesso tavolo viene rifiutato. */
 const paymentsInFlight = new Set<string>();
 /** Ultimo incasso riuscito per tavolo: serve a fermare il "doppio clic" che arriva a incasso già concluso. */
@@ -246,6 +259,26 @@ async function executeTablePaymentUnguarded(
   const cashSession = getOpenCashSession(params.edgeDb);
   if (!cashSession) {
     return { ok: false, ...CASH_SESSION_CLOSED, status: 409 };
+  }
+
+  const pending = getPendingReceipt(params.tableId);
+  if (pending && params.resumePendingId !== pending.id) {
+    return {
+      ok: false,
+      error:
+        "Incasso da verificare: l'RT non ha risposto e lo scontrino potrebbe essere già uscito. " +
+        "Controlla l'RT e chiedi a un responsabile di confermare l'esito prima di incassare di nuovo",
+      status: 409,
+      code: "RECEIPT_PENDING_VERIFICATION",
+    };
+  }
+  if (params.resumePendingId && (!pending || !pending.confirmedIssued)) {
+    return {
+      ok: false,
+      error: "Nessuna conferma dello scontrino emesso: non si può completare l'incasso",
+      status: 409,
+      code: "RECEIPT_PENDING_NOT_CONFIRMED",
+    };
   }
 
   const bill = consolidateBillForTable(params.edgeDb, params.tableId);
@@ -383,15 +416,68 @@ async function executeTablePaymentUnguarded(
         },
         error: undefined,
       }
-    : await hardware.emitReceipt({
-        locationId: params.locationId,
-        tableId: params.tableId,
-        paymentMethod,
-        documentType: params.documentType ?? "RECEIPT",
-        lines: receiptLines,
-        amountReceived: cashSplit?.amountReceived,
-        paymentSplits,
-      });
+    : pending?.confirmedIssued
+      ? {
+          // Scontrino già uscito sull'RT (confermato da un responsabile): non si riemette.
+          success: true as const,
+          receipt: {
+            ...createMockReceipt({
+              locationId: params.locationId,
+              tableId: params.tableId,
+              paymentMethod,
+              documentType: params.documentType ?? "RECEIPT",
+              lines: receiptLines,
+              amountReceived: cashSplit?.amountReceived,
+              paymentSplits,
+            }),
+            id: pending.rtRef,
+          },
+          error: undefined,
+          uncertain: undefined,
+          pendingRef: undefined,
+        }
+      : await hardware.emitReceipt({
+          locationId: params.locationId,
+          tableId: params.tableId,
+          paymentMethod,
+          documentType: params.documentType ?? "RECEIPT",
+          lines: receiptLines,
+          amountReceived: cashSplit?.amountReceived,
+          paymentSplits,
+        });
+
+  if (pending?.confirmedIssued && Math.abs(payAmount - pending.amount) > 0.005) {
+    return {
+      ok: false,
+      error: `L'importo (€ ${payAmount.toFixed(2)}) non coincide con quello dello scontrino già emesso (€ ${pending.amount.toFixed(2)})`,
+      status: 409,
+      code: "RECEIPT_PENDING_AMOUNT_MISMATCH",
+    };
+  }
+
+  if (!receiptResult.success && receiptResult.uncertain) {
+    // L'RT non ha risposto: lo scontrino potrebbe essere uscito. Si blocca il tavolo per nuovi
+    // incassi (niente doppio scontrino) finché un responsabile non controlla l'RT.
+    setPendingReceipt({
+      id: randomUUID(),
+      tableId: params.tableId,
+      tableLabel: params.tableLabel,
+      amount: payAmount,
+      rtRef: receiptResult.pendingRef ?? "RT-?",
+      splitMode: params.splitMode,
+      checkId: params.checkId,
+      createdAt: new Date().toISOString(),
+      reason: receiptResult.error ?? "L'RT non ha risposto",
+    });
+    return {
+      ok: false,
+      error:
+        "L'RT non ha risposto: lo scontrino potrebbe essere già uscito. L'incasso NON è stato registrato. " +
+        "Controlla l'RT e chiedi a un responsabile di confermare l'esito",
+      status: 409,
+      code: "RECEIPT_PENDING_VERIFICATION",
+    };
+  }
 
   if (!receiptResult.success || !receiptResult.receipt) {
     return { ok: false, error: receiptResult.error ?? "Errore emissione scontrino", status: 500 };
@@ -521,6 +607,9 @@ async function executeTablePaymentUnguarded(
   if (params.paymentRequestId) {
     completePaymentRequest(params.paymentRequestId);
   }
+
+  // Incasso completato: l'eventuale esito da verificare è risolto.
+  clearPendingReceipt(params.tableId);
 
   if (tableFreed) {
     if (getCounterOrder(params.tableId)) {

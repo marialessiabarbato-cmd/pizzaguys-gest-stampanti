@@ -21,6 +21,13 @@ describe("MockHardwareBridge", () => {
     expect(content).toContain("TEST");
   });
 
+  it("annulla un documento nel mock", async () => {
+    printDir = await mkdtemp(join(tmpdir(), "pg-print-"));
+    const result = await new MockHardwareBridge({ printDir }).voidReceipt("RT-HUBBI_12345678", "doppio");
+    expect(result.success).toBe(true);
+    expect(result.voidDocumentId).toBe("ANNULLO-12345678");
+  });
+
   it("emette scontrino mock", async () => {
     printDir = await mkdtemp(join(tmpdir(), "pg-print-"));
     const bridge = new MockHardwareBridge({ printDir });

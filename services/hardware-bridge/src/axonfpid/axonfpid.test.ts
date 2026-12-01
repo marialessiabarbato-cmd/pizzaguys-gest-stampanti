@@ -114,6 +114,28 @@ describe("AxonFpidFiscal con RT finto", () => {
     expect(res.success).toBe(false);
     expect(res.error).toContain("NON ripetere");
     expect(rt.documents).toHaveLength(0);
+    // Esito incerto: lo scontrino potrebbe essere uscito, con il riferimento per controllarlo.
+    expect(res.uncertain).toBe(true);
+    expect(res.pendingRef).toMatch(/^RT-/);
+  });
+
+  it("un errore dell'RT non è un esito incerto", async () => {
+    dir = await mkdtemp(join(tmpdir(), "pg-axon-"));
+    rt = startFakeRt({ dir });
+    const res = await new AxonFpidFiscal({ dir, timeoutMs: 300, pollMs: 20 }).emitReceipt(
+      order({ documentType: "INVOICE" }),
+    );
+    expect(res.success).toBe(false);
+    expect(res.uncertain).toBeUndefined();
+  });
+
+  it("l'annullo sull'RT non è abilitato e non scrive nulla", async () => {
+    dir = await mkdtemp(join(tmpdir(), "pg-axon-"));
+    rt = startFakeRt({ dir });
+    const res = await new AxonFpidFiscal({ dir, timeoutMs: 300, pollMs: 20 }).voidReceipt();
+    expect(res.success).toBe(false);
+    expect(res.unsupported).toBe(true);
+    expect(rt.documents).toHaveLength(0);
   });
 
   it("non scrive nulla nella cartella per documenti non supportati", async () => {

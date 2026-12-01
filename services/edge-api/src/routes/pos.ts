@@ -38,7 +38,11 @@ import {
   clearTableOrders,
   consumeDiscountToken,
   createDiscountToken,
+  clearPendingReceipt,
+  confirmPendingReceiptIssued,
   getAnalyticSplit,
+  getPendingReceipt,
+  listPendingReceipts,
   getOrderByTable,
   getPendingPaymentRequests,
   getRomanSplit,
@@ -575,6 +579,51 @@ export async function posRoutes(app: FastifyInstance) {
     };
   });
 
+  // Incassi con esito fiscale incerto (l'RT non ha risposto): vanno verificati da un responsabile.
+  app.get("/api/pos/pending-receipts", async () => ({ pending: listPendingReceipts() }));
+
+  app.post<{ Params: { id: string } }>(
+    "/api/pos/tables/:id/pending-receipt/resolve",
+    async (req, reply) => {
+      const body = (req.body ?? {}) as {
+        pin?: string;
+        outcome?: "ISSUED" | "NOT_ISSUED";
+        rtDocumentNumber?: string;
+      };
+      if (body.outcome !== "ISSUED" && body.outcome !== "NOT_ISSUED") {
+        return reply.status(400).send({ error: "Esito non valido (ISSUED o NOT_ISSUED)" });
+      }
+      const pending = getPendingReceipt(req.params.id);
+      if (!pending) return reply.status(404).send({ error: "Nessun incasso da verificare su questo tavolo" });
+
+      const manager = await verifyManagerPin(app.edgeDb, body.pin ?? "");
+      if (!manager) {
+        return reply.status(403).send({ error: "PIN responsabile non valido", code: "MANAGER_PIN_REQUIRED" });
+      }
+
+      if (body.outcome === "NOT_ISSUED") {
+        clearPendingReceipt(req.params.id);
+      } else {
+        confirmPendingReceiptIssued(req.params.id, manager.id, body.rtDocumentNumber?.trim());
+      }
+
+      writeEdgeAudit(app.edgeDb, {
+        staffId: manager.id,
+        operation: "RECEIPT_PENDING_RESOLVED",
+        severity: "WARNING",
+        nextState: {
+          tableId: req.params.id,
+          outcome: body.outcome,
+          amount: pending.amount,
+          rtRef: pending.rtRef,
+          rtDocumentNumber: body.rtDocumentNumber ?? null,
+        },
+      });
+
+      return { ok: true, outcome: body.outcome, pending: getPendingReceipt(req.params.id) ?? null };
+    },
+  );
+
   app.post<{ Params: { id: string } }>("/api/pos/tables/:id/pay", async (req, reply) => {
     const parsed = payTableSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -623,6 +672,7 @@ export async function posRoutes(app: FastifyInstance) {
       documentType: parsed.data.documentType,
       invoiceCustomer: parsed.data.invoiceCustomer,
       fullMealReceipt: parsed.data.fullMealReceipt,
+      resumePendingId: parsed.data.resumePendingId,
       guests: getTableRuntime(req.params.id).guests ?? ctx.defaultGuests ?? undefined,
     });
 

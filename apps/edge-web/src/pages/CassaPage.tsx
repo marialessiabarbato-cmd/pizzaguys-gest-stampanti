@@ -17,6 +17,7 @@ import { OffCanvas, offCanvasFooterClass } from "../components/OffCanvas";
 import { CassaHeader } from "../components/CassaHeader";
 import { TableMapViewport } from "../components/TableMapViewport";
 import { ConfirmModal } from "../components/ConfirmModal";
+import { PendingReceiptModal, type PendingReceiptInfo } from "../components/PendingReceiptModal";
 import { CounterOrderModal, type CounterChannel } from "../components/CounterOrderModal";
 import { DiscountModal } from "../components/DiscountModal";
 import { DiscountPresetsBar } from "../components/DiscountPresetsBar";
@@ -348,6 +349,9 @@ export function CassaPage({
   const [venueCapacityWarning, setVenueCapacityWarning] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const payInFlightRef = useRef(false);
+  const resumePendingRef = useRef<string | undefined>(undefined);
+  const [pendingVerify, setPendingVerify] = useState<PendingReceiptInfo | null>(null);
+  const [pendingVerifyError, setPendingVerifyError] = useState("");
   const tablesRef = useRef(tables);
   const pendingUnlockTableRef = useRef(pendingUnlockTable);
   const pendingUnlockActionRef = useRef(pendingUnlockAction);
@@ -1399,6 +1403,7 @@ export function CassaPage({
       documentType,
       invoiceCustomer: documentType === "INVOICE" ? invoiceCustomer : undefined,
       fullMealReceipt: documentType === "INVOICE" && fullMealReceipt,
+      resumePendingId: resumePendingRef.current,
     };
 
     if (amount <= 0) {
@@ -1521,10 +1526,53 @@ export function CassaPage({
       }
       loadTables();
     } catch (err) {
+      const code = (err as { code?: string } | null)?.code;
+      if (code === "RECEIPT_PENDING_VERIFICATION" && selectedTable) {
+        // L'RT non ha risposto: serve il controllo di un responsabile prima di incassare ancora.
+        try {
+          const list = await edgeApi<{ pending: PendingReceiptInfo[] }>("/api/pos/pending-receipts");
+          const mine = list.pending.find((p) => p.tableId === selectedTable.id);
+          if (mine) {
+            setPendingVerifyError("");
+            setPendingVerify(mine);
+          }
+        } catch {
+          /* se non si legge l'elenco resta il messaggio d'errore */
+        }
+      }
       setPaymentError(err instanceof Error ? err.message : "Errore pagamento");
     } finally {
+      resumePendingRef.current = undefined;
       payInFlightRef.current = false;
       setLoading(false);
+    }
+  };
+
+  const resolvePendingReceipt = async (
+    outcome: "ISSUED" | "NOT_ISSUED",
+    pin: string,
+    rtDocumentNumber: string,
+  ) => {
+    if (!pendingVerify) return;
+    setPendingVerifyError("");
+    try {
+      await edgeApi(`/api/pos/tables/${pendingVerify.tableId}/pending-receipt/resolve`, {
+        method: "POST",
+        body: JSON.stringify({ pin, outcome, rtDocumentNumber: rtDocumentNumber || undefined }),
+      });
+    } catch (err) {
+      setPendingVerifyError(err instanceof Error ? err.message : "Errore verifica");
+      return;
+    }
+    const id = pendingVerify.id;
+    setPendingVerify(null);
+    setPaymentError("");
+    if (outcome === "ISSUED") {
+      // Lo scontrino è già uscito: si registra l'incasso senza riemetterlo.
+      resumePendingRef.current = id;
+      await handlePay();
+    } else {
+      setMessage("Sbloccato: puoi riprovare l'incasso");
     }
   };
 
@@ -2735,6 +2783,16 @@ export function CassaPage({
             setPresetPinError("");
           }}
           error={presetPinError}
+        />
+      )}
+
+      {pendingVerify && (
+        <PendingReceiptModal
+          pending={pendingVerify}
+          busy={loading}
+          error={pendingVerifyError}
+          onResolve={(outcome, pin, rtNumber) => void resolvePendingReceipt(outcome, pin, rtNumber)}
+          onClose={() => setPendingVerify(null)}
         />
       )}
 

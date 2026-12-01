@@ -5,6 +5,7 @@ export type {
   PrintResult,
   PrintTarget,
   ReceiptResult,
+  VoidReceiptResult,
   ZReportResult,
 } from "./types.js";
 export {
@@ -31,6 +32,7 @@ function withFiscal(base: HardwareBridge, fiscal: AxonFpidFiscal): HardwareBridg
     printEscPos: (...args) => base.printEscPos(...args),
     getPrinterStatus: (...args) => base.getPrinterStatus(...args),
     emitReceipt: (order) => fiscal.emitReceipt(order),
+    voidReceipt: () => fiscal.voidReceipt(),
     emitZReport: () => fiscal.emitZReport(),
     openCashDrawer: () => fiscal.openCashDrawer(),
   };
