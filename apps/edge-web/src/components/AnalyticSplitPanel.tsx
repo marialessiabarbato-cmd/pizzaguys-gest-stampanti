@@ -44,7 +44,15 @@ interface TableBill {
   };
 }
 
-function DraggableLine({ line }: { line: BillLine }) {
+function DraggableLine({
+  line,
+  selected,
+  onToggle,
+}: {
+  line: BillLine;
+  selected?: boolean;
+  onToggle?: (lineId: string) => void;
+}) {
   const { attributes, listeners, setNodeRef, transform, isDragging } = useDraggable({
     id: line.id,
     disabled: line.paid === true,
@@ -59,9 +67,15 @@ function DraggableLine({ line }: { line: BillLine }) {
       style={style}
       {...listeners}
       {...attributes}
-      className={`mb-2 rounded border border-[hsl(var(--pg-border))] bg-[hsl(var(--pg-background))] p-2 text-sm ${
-        line.paid ? "opacity-60" : "cursor-grab active:cursor-grabbing"
-      }`}
+      onClick={() => {
+        if (!line.paid) onToggle?.(line.id);
+      }}
+      aria-pressed={selected ?? false}
+      className={`mb-2 rounded border bg-[hsl(var(--pg-background))] p-2 text-sm ${
+        selected
+          ? "border-[hsl(var(--pg-primary))] ring-2 ring-[hsl(var(--pg-primary))]"
+          : "border-[hsl(var(--pg-border))]"
+      } ${line.paid ? "opacity-60" : "cursor-grab active:cursor-grabbing"}`}
     >
       <div className="font-medium">
         {line.quantity}× {line.name}
@@ -80,6 +94,8 @@ function DropColumn({
   total,
   paid,
   onPay,
+  selectedIds,
+  onToggleLine,
 }: {
   id: string;
   title: string;
@@ -87,6 +103,8 @@ function DropColumn({
   total?: number;
   paid?: boolean;
   onPay?: () => void;
+  selectedIds?: Set<string>;
+  onToggleLine?: (lineId: string) => void;
 }) {
   const { setNodeRef, isOver } = useDroppable({ id });
 
@@ -105,10 +123,17 @@ function DropColumn({
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto">
         {lines.map((line) => (
-          <DraggableLine key={line.id} line={line} />
+          <DraggableLine
+            key={line.id}
+            line={line}
+            selected={selectedIds?.has(line.id)}
+            onToggle={onToggleLine}
+          />
         ))}
         {lines.length === 0 && (
-          <p className="text-center text-xs text-[hsl(var(--pg-muted-foreground))]">Trascina qui</p>
+          <p className="text-center text-xs text-[hsl(var(--pg-muted-foreground))]">
+            Trascina qui o tocca una riga
+          </p>
         )}
       </div>
       {onPay && !paid && lines.length > 0 && (
@@ -139,6 +164,8 @@ export function AnalyticSplitPanel({
   const remainingCovers = bill.lines.filter((l) => l.id.startsWith("__cover_charge__")).length;
   const [restSharesInput, setRestSharesInput] = useState(String(Math.max(2, remainingCovers)));
   const [activeId, setActiveId] = useState<string | null>(null);
+  /** Righe toccate, da spostare in un conto con un solo tocco (alternativa al trascinamento). */
+  const [selected, setSelected] = useState<Set<string>>(new Set());
   const [saving, setSaving] = useState(false);
   const [checkCountInput, setCheckCountInput] = useState("2");
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 8 } }));
@@ -174,25 +201,53 @@ export function AnalyticSplitPanel({
     }
   };
 
+  /** Sposta righe in un conto (o in "unassigned"); i conti già pagati non si toccano. */
+  const moveLines = (lineIds: string[], targetId: string) => {
+    if (!split || lineIds.length === 0) return;
+    const target = split.checks.find((c) => c.id === targetId);
+    if (targetId !== "unassigned" && (!target || target.paid)) return;
+    const moving = new Set(lineIds);
+    const checks = split.checks.map((c) => ({
+      id: c.id,
+      label: c.label,
+      lineIds: c.paid ? c.lineIds : c.lineIds.filter((id) => !moving.has(id)),
+    }));
+    if (targetId !== "unassigned") {
+      checks.find((c) => c.id === targetId)?.lineIds.push(...lineIds);
+    }
+    setSelected(new Set());
+    void saveAssignments(checks);
+  };
+
+  const toggleLine = (lineId: string) =>
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(lineId)) next.delete(lineId);
+      else next.add(lineId);
+      return next;
+    });
+
   const handleDragEnd = (event: DragEndEvent) => {
     setActiveId(null);
     if (!split || !event.over) return;
 
     const lineId = String(event.active.id);
-    const targetId = String(event.over.id);
+    // Se la riga trascinata fa parte della selezione si spostano tutte le righe selezionate.
+    const ids = selected.has(lineId) ? [...selected] : [lineId];
+    moveLines(ids, String(event.over.id));
+  };
 
-    const checks = split.checks.map((c) => ({
-      id: c.id,
-      label: c.label,
-      lineIds: c.lineIds.filter((id) => id !== lineId),
-    }));
+  const unassignedCovers = (columns?.unassigned ?? []).filter((l) => l.id.startsWith("__cover_charge__"));
+  const openChecks = split ? split.checks.filter((c) => !c.paid) : [];
 
-    if (targetId !== "unassigned") {
-      const target = checks.find((c) => c.id === targetId);
-      if (target) target.lineIds.push(lineId);
-    }
-
-    void saveAssignments(checks);
+  /** Un coperto per conto, a rotazione: chi ha i coperti non assegnati li distribuisce in un colpo. */
+  const distributeCovers = () => {
+    if (!split || unassignedCovers.length === 0 || openChecks.length === 0) return;
+    const checks = split.checks.map((c) => ({ id: c.id, label: c.label, lineIds: [...c.lineIds], paid: c.paid }));
+    const targets = checks.filter((c) => !c.paid);
+    unassignedCovers.forEach((l, i) => targets[i % targets.length]?.lineIds.push(l.id));
+    setSelected(new Set());
+    void saveAssignments(checks.map(({ id, label, lineIds }) => ({ id, label, lineIds })));
   };
 
   const startSplit = async (checkCount: number) => {
@@ -249,8 +304,54 @@ export function AnalyticSplitPanel({
       onDragStart={(e) => setActiveId(String(e.active.id))}
       onDragEnd={handleDragEnd}
     >
+      {selected.size > 0 ? (
+        <div className="mb-2 flex flex-wrap items-center gap-2 rounded-lg border border-[hsl(var(--pg-primary))] p-2">
+          <span className="text-sm font-medium">
+            {selected.size} {selected.size === 1 ? "riga" : "righe"} → sposta in:
+          </span>
+          {openChecks.map((c) => (
+            <Button
+              key={c.id}
+              variant="outline"
+              className="min-h-10"
+              disabled={saving}
+              onClick={() => moveLines([...selected], c.id)}
+            >
+              {c.label}
+            </Button>
+          ))}
+          <Button
+            variant="outline"
+            className="min-h-10"
+            disabled={saving}
+            onClick={() => moveLines([...selected], "unassigned")}
+          >
+            Non assegnato
+          </Button>
+          <Button variant="outline" className="min-h-10" onClick={() => setSelected(new Set())}>
+            Annulla
+          </Button>
+        </div>
+      ) : (
+        <div className="mb-2 flex flex-wrap items-center gap-2">
+          {unassignedCovers.length > 0 && openChecks.length > 0 && (
+            <Button variant="outline" className="min-h-10" disabled={saving} onClick={distributeCovers}>
+              Distribuisci {unassignedCovers.length} {unassignedCovers.length === 1 ? "coperto" : "coperti"} ai conti
+            </Button>
+          )}
+          <p className="text-xs text-[hsl(var(--pg-muted-foreground))]">
+            Tocca una o più righe per scegliere il conto, oppure trascinale.
+          </p>
+        </div>
+      )}
       <div className="flex gap-2 overflow-x-auto pb-2">
-        <DropColumn id="unassigned" title="Non assegnato" lines={columns.unassigned} />
+        <DropColumn
+          id="unassigned"
+          title="Non assegnato"
+          lines={columns.unassigned}
+          selectedIds={selected}
+          onToggleLine={toggleLine}
+        />
         {columns.checks.map((check) => (
           <DropColumn
             key={check.id}
@@ -259,6 +360,8 @@ export function AnalyticSplitPanel({
             lines={check.lines}
             total={check.total}
             paid={check.paid}
+            selectedIds={selected}
+            onToggleLine={toggleLine}
             onPay={
               check.paid || check.lines.length === 0
                 ? undefined
