@@ -117,15 +117,40 @@ function orderToBillLines(order: TableOrder): BillLine[] {
   return lines;
 }
 
+/** Id di una singola unità di una riga con quantità > 1 (split analitico). */
+export function unitLineId(lineId: string, index: number): string {
+  return `${lineId}#u${index}`;
+}
+
+/**
+ * Split analitico: una riga "4× Margherita" diventa 4 righe singole, così ogni pizza si può
+ * assegnare a un conto diverso. Il totale resta identico (l'eventuale centesimo di resto va
+ * sull'ultima unità).
+ */
+function expandLineToUnits(line: BillLine): BillLine[] {
+  if (line.quantity <= 1) return [line];
+  const cents = Math.round(line.lineTotal * 100);
+  const each = Math.floor(cents / line.quantity);
+  return Array.from({ length: line.quantity }, (_, i) => {
+    const unitCents = i === line.quantity - 1 ? cents - each * (line.quantity - 1) : each;
+    return {
+      ...line,
+      id: unitLineId(line.id, i + 1),
+      quantity: 1,
+      lineTotal: unitCents / 100,
+    };
+  });
+}
+
 export function consolidateTableBill(tableId: string, coverCharge?: CoverChargeParams): TableBill {
   const draft = getOrderByTable(tableId);
   const submitted = getSubmittedOrdersByTable(tableId);
   const orders = [...(draft ? [draft] : []), ...submitted];
 
-  const lines = orders.flatMap(orderToBillLines);
-  let total = roundToFiveCents(lines.reduce((sum, l) => sum + l.lineTotal, 0));
-
   const analytic = getAnalyticSplit(tableId);
+  const baseLines = orders.flatMap(orderToBillLines);
+  const lines = analytic ? baseLines.flatMap(expandLineToUnits) : baseLines;
+  let total = roundToFiveCents(lines.reduce((sum, l) => sum + l.lineTotal, 0));
 
   let coverChargeInfo: TableBill["coverCharge"];
   if (coverCharge && coverCharge.guestCount > 0 && coverCharge.unitPrice > 0) {

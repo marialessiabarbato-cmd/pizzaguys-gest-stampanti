@@ -72,6 +72,41 @@ describe("coperto nel conto", () => {
   });
 });
 
+describe("split analitico: quantità in righe singole", () => {
+  it("4 pizze uguali diventano 4 righe da assegnare, totale invariato", () => {
+    const now = new Date().toISOString();
+    upsertOrder({
+      id: "o2",
+      tableId: TABLE,
+      operatorId: "op",
+      operatorName: "Op",
+      channel: "TABLE",
+      lines: [{ id: "q1", productId: "p1", name: "Margherita", quantity: 4, unitPrice: 8.33, channel: "TABLE" }],
+      createdAt: now,
+      updatedAt: now,
+    } as never);
+    markOrderSubmitted("o2");
+
+    const before = consolidateTableBill(TABLE);
+    expect(before.lines).toHaveLength(1);
+
+    startAnalyticSplit(TABLE, 2);
+    let bill = consolidateTableBill(TABLE);
+    expect(bill.lines).toHaveLength(4);
+    expect(bill.lines.every((l) => l.quantity === 1 && l.id.startsWith("q1#u"))).toBe(true);
+    expect(Math.round(bill.lines.reduce((s, l) => s + l.lineTotal, 0) * 100)).toBe(Math.round(8.33 * 4 * 100));
+
+    const [c1, c2] = bill.analyticSplit!.checks as unknown as [{ id: string; label: string }, { id: string; label: string }];
+    updateAnalyticSplit(TABLE, [
+      { id: c1.id, label: c1.label, lineIds: ["q1#u1"] },
+      { id: c2.id, label: c2.label, lineIds: ["q1#u2", "q1#u3"] },
+    ]);
+    bill = consolidateTableBill(TABLE);
+    expect(bill.analyticSplit?.unassignedLineIds).toEqual(["q1#u4"]);
+    expect(bill.analyticSplit!.checks.map((c) => c.total)).toEqual([8.33, 16.66]);
+  });
+});
+
 describe("sconto in euro", () => {
   it("aggiunge la riga Sconto in fondo e riduce il totale", () => {
     seedOrder();

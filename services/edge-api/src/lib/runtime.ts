@@ -503,6 +503,14 @@ export function isAnalyticSplitComplete(split: AnalyticSplit): boolean {
 }
 
 /** Righe già incassate con un conto analitico. */
+/** Riga (o una sua unità, in split analitico "#uN") già incassata con un conto pagato. */
+export function isLinePaid(tableId: string, lineId: string): boolean {
+  const paid = getPaidLineIds(tableId);
+  if (paid.has(lineId)) return true;
+  for (const id of paid) if (id.startsWith(`${lineId}#u`)) return true;
+  return false;
+}
+
 export function getPaidLineIds(tableId: string): Set<string> {
   return new Set(analyticSplits.get(tableId)?.paidLineIds ?? []);
 }
@@ -649,12 +657,11 @@ export function applyTableDiscount(
   discountPresetLabel?: string,
 ): { ok: boolean; updatedLines: number; error?: string } {
   let updatedLines = 0;
-  const paidIds = getPaidLineIds(tableId);
   for (const [orderId, order] of orders) {
     if (order.tableId !== tableId) continue;
     const lines = order.lines.map((l) => {
       const effectiveQty = l.quantity - (l.voidedQuantity ?? 0);
-      if (effectiveQty <= 0 || paidIds.has(l.id)) return l;
+      if (effectiveQty <= 0 || isLinePaid(tableId, l.id)) return l;
       updatedLines += 1;
       return { ...l, discountPercent, discountToken, discountPresetLabel };
     });
@@ -766,7 +773,7 @@ export function stornoLine(
   if (!order?.submittedAt) return { ok: false, error: "Ordine non trovato o non inviato" };
   const line = order.lines.find((l) => l.id === lineId);
   if (!line) return { ok: false, error: "Riga non trovata" };
-  if (getPaidLineIds(order.tableId).has(lineId)) {
+  if (isLinePaid(order.tableId, lineId)) {
     return { ok: false, error: "Riga già pagata: non si può stornare" };
   }
   const voided = line.voidedQuantity ?? 0;
