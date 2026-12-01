@@ -296,16 +296,15 @@ async function executeTablePaymentUnguarded(
       return { ok: false, error: "Split romano già completato", status: 400 };
     }
     payAmount = roman.shareAmounts[roman.paidShares] ?? bill.total;
-    receiptLines = billToReceiptLines(bill, payAmount);
+    // Ogni quota è un documento a sé per l'importo incassato, senza elenco dei piatti: una sola
+    // riga con la quota esatta (nessun prezzo riscalato, nessuno scarto di centesimi).
+    const romanLabel = `Quota conto alla romana ${roman.paidShares + 1}/${roman.shares}`;
+    receiptLines = billToReceiptLines(bill, payAmount, undefined, {
+      fullMeal: true,
+      fullMealLabel: romanLabel,
+    });
     if (receiptLines.length === 0) {
-      receiptLines = [
-        {
-          name: `Quota ${roman.paidShares + 1}/${roman.shares}`,
-          quantity: 1,
-          unitPrice: payAmount,
-          vatRate: 10,
-        },
-      ];
+      receiptLines = [{ name: romanLabel, quantity: 1, unitPrice: payAmount, vatRate: 10 }];
     }
   } else if (isAnalytic && analytic && params.checkId) {
     const check = analytic.checks.find((c) => c.id === params.checkId);

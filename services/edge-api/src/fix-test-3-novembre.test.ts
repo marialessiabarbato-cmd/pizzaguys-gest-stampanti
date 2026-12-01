@@ -243,6 +243,10 @@ describe("test in loco 3/11", () => {
     const q1 = await pay(t, { splitMode: "ROMAN", paymentMethod: "CASH", amountReceived: 20 });
     expect(q1.status, JSON.stringify(q1.body)).toBe(200);
     expect(q1.body.status).not.toBe("FREE");
+    // Scontrino della quota: una sola riga con l'importo esatto, non tutto il tavolo riscalato.
+    expect(q1.body.receipt.lines).toEqual([
+      expect.objectContaining({ name: "Quota conto alla romana 1/2", quantity: 1, unitPrice: amounts[0] }),
+    ]);
     await new Promise((r) => setTimeout(r, 8_200)); // oltre la finestra anti-doppio-colpo
     const q2 = await pay(t, { splitMode: "ROMAN", paymentMethod: "CASH", amountReceived: 20 });
     expect(q2.status, JSON.stringify(q2.body)).toBe(200);
