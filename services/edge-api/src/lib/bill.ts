@@ -142,6 +142,37 @@ function expandLineToUnits(line: BillLine): BillLine[] {
   });
 }
 
+/**
+ * Riallinea gli id assegnati a un conto con le righe attuali del conto. Uno split avviato prima
+ * dell'espansione in unità può contenere l'id della riga intera ("uuid") mentre ora ci sono
+ * "uuid#u1…": l'id intero diventa le sue unità. Con `dropUnknown` gli id che non esistono più
+ * (riga stornata, sostituita) vengono scartati invece di bloccare ogni salvataggio con un 400.
+ */
+export function resolveAssignedLineIds(
+  ids: string[],
+  knownIds: Set<string>,
+  dropUnknown = true,
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (id: string) => {
+    if (!seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  };
+  for (const id of ids) {
+    if (knownIds.has(id)) {
+      push(id);
+      continue;
+    }
+    const expanded = [...knownIds].filter((k) => k.startsWith(`${id}#`));
+    if (expanded.length > 0) expanded.forEach(push);
+    else if (!dropUnknown) push(id);
+  }
+  return out;
+}
+
 export function consolidateTableBill(tableId: string, coverCharge?: CoverChargeParams): TableBill {
   const draft = getOrderByTable(tableId);
   const submitted = getSubmittedOrdersByTable(tableId);
@@ -226,12 +257,18 @@ export function consolidateTableBill(tableId: string, coverCharge?: CoverChargeP
 
   let analyticSplit: AnalyticSplitInfo | undefined;
   if (analytic) {
-    const assigned = new Set(analytic.checks.flatMap((c) => c.lineIds));
+    const everyLine = [...paidLines, ...lines];
+    const knownIds = new Set(everyLine.map((l) => l.id));
+    // Id assegnati riallineati alle righe attuali (conti pagati invariati).
+    const resolvedChecks = analytic.checks.map((c) => ({
+      ...c,
+      lineIds: c.paid ? c.lineIds : resolveAssignedLineIds(c.lineIds, knownIds),
+    }));
+    const assigned = new Set(resolvedChecks.flatMap((c) => c.lineIds));
     const unassignedLineIds = lines
       .filter((l) => l.id !== DISCOUNT_LINE_ID && !assigned.has(l.id))
       .map((l) => l.id);
-    const everyLine = [...paidLines, ...lines];
-    const checks: AnalyticCheckInfo[] = analytic.checks.map((c) => ({
+    const checks: AnalyticCheckInfo[] = resolvedChecks.map((c) => ({
       id: c.id,
       label: c.label,
       lineIds: c.lineIds,

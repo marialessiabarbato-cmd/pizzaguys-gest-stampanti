@@ -60,7 +60,7 @@ import {
   setTableCoverWaived,
   setTableDiscountAmount,
 } from "../lib/runtime.js";
-import { DISCOUNT_LINE_ID } from "../lib/bill.js";
+import { DISCOUNT_LINE_ID, resolveAssignedLineIds } from "../lib/bill.js";
 import { verifyManagerPin } from "../lib/staff-auth.js";
 import { CASH_SESSION_CLOSED, isCashSessionOpen } from "../lib/cash-session.js";
 import { broadcast, broadcastTableStatus } from "../lib/ws-hub.js";
@@ -470,6 +470,8 @@ export async function posRoutes(app: FastifyInstance) {
       );
       for (const check of parsed.data.checks) {
         if (paidCheckIds.has(check.id)) continue; // conto già incassato: non si tocca
+        // Id di righe intere (split avviato prima dell'espansione in unità) → loro unità.
+        check.lineIds = resolveAssignedLineIds(check.lineIds, lineIds, false);
         for (const lineId of check.lineIds) {
           if (!lineIds.has(lineId)) {
             return reply.status(400).send({ error: `Riga ${lineId} non valida` });

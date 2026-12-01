@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { billLinesForCheck, consolidateTableBill, DISCOUNT_LINE_ID, isCoverLineId } from "./bill.js";
+import {
+  billLinesForCheck,
+  consolidateTableBill,
+  DISCOUNT_LINE_ID,
+  isCoverLineId,
+  resolveAssignedLineIds,
+} from "./bill.js";
 import {
   clearAnalyticSplit,
   clearTableOrders,
@@ -104,6 +110,49 @@ describe("split analitico: quantità in righe singole", () => {
     bill = consolidateTableBill(TABLE);
     expect(bill.analyticSplit?.unassignedLineIds).toEqual(["q1#u4"]);
     expect(bill.analyticSplit!.checks.map((c) => c.total)).toEqual([8.33, 16.66]);
+  });
+});
+
+describe("split analitico: id assegnati salvati con il formato precedente", () => {
+  it("l'id di una riga intera diventa le sue unità e gli id ormai inesistenti sono scartati", () => {
+    const now = new Date().toISOString();
+    upsertOrder({
+      id: "o3",
+      tableId: TABLE,
+      operatorId: "op",
+      operatorName: "Op",
+      channel: "TABLE",
+      lines: [
+        { id: "r1", productId: "p1", name: "Campari Spritz", quantity: 4, unitPrice: 5, channel: "TABLE" },
+        { id: "r2", productId: "p2", name: "Margherita", quantity: 1, unitPrice: 8, channel: "TABLE" },
+      ],
+      createdAt: now,
+      updatedAt: now,
+    } as never);
+    markOrderSubmitted("o3");
+
+    startAnalyticSplit(TABLE, 2);
+    const [c1, c2] = consolidateTableBill(TABLE).analyticSplit!.checks as unknown as [
+      { id: string; label: string },
+      { id: string; label: string },
+    ];
+    // come uno split avviato prima dell'espansione: id intero + un id che non esiste più
+    updateAnalyticSplit(TABLE, [
+      { id: c1.id, label: c1.label, lineIds: ["r1", "riga-stornata"] },
+      { id: c2.id, label: c2.label, lineIds: [] },
+    ]);
+
+    const bill = consolidateTableBill(TABLE);
+    expect(bill.analyticSplit?.checks[0]?.lineIds).toEqual(["r1#u1", "r1#u2", "r1#u3", "r1#u4"]);
+    expect(bill.analyticSplit?.checks[0]?.total).toBe(20);
+    expect(bill.analyticSplit?.unassignedLineIds).toEqual(["r2"]);
+    expect(billLinesForCheck(bill, c1.id)).toHaveLength(4);
+  });
+
+  it("resolveAssignedLineIds: non duplica e può tenere gli id sconosciuti", () => {
+    const known = new Set(["a#u1", "a#u2", "b"]);
+    expect(resolveAssignedLineIds(["a", "a#u1", "x"], known)).toEqual(["a#u1", "a#u2"]);
+    expect(resolveAssignedLineIds(["b", "x"], known, false)).toEqual(["b", "x"]);
   });
 });
 
