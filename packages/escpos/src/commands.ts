@@ -20,6 +20,13 @@ export const CMD_TRIPLE_SIZE = Buffer.from([GS, 0x21, 0x22]);
 export const CMD_REVERSE_ON = Buffer.from([GS, 0x42, 0x01]);
 export const CMD_REVERSE_OFF = Buffer.from([GS, 0x42, 0x00]);
 
+/**
+ * Spazio extra tra le righe di testo ingrandito (comande e annullo): ESC J n avanza di n punti
+ * (~0,125 mm l'uno sulla ST30, 203 dpi) dopo la riga. 10 punti ≈ 1,2 mm: leggermente più arioso.
+ */
+export const LINE_GAP_DOTS = 10;
+export const CMD_LINE_GAP = Buffer.from([ESC, 0x4a, LINE_GAP_DOTS]);
+
 /** Caratteri per riga in font normale su carta 80 mm (es. POS Italia ST30). */
 export const LINE_WIDTH = 48;
 /**

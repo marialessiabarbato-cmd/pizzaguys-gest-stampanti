@@ -5,6 +5,7 @@ import {
   CMD_DOUBLE_HEIGHT,
   CMD_DOUBLE_SIZE,
   CMD_INIT,
+  CMD_LINE_GAP,
   CMD_NORMAL_SIZE,
   CMD_REVERSE_OFF,
   CMD_REVERSE_ON,
@@ -66,6 +67,11 @@ export function wrapWithIndent(text: string, prefix: string, width = LINE_WIDTH)
   return rows.map((row, i) => (i === 0 ? prefix : indent) + row);
 }
 
+/** Aggiunge un piccolo spazio dopo ogni riga (interlinea più ariosa per il testo ingrandito). */
+function spaced(lines: Buffer[]): Buffer[] {
+  return lines.flatMap((l) => [l, CMD_LINE_GAP]);
+}
+
 function wrappedLines(text: string, prefix: string, width = LINE_WIDTH): Buffer[] {
   return wrapWithIndent(text, prefix, width).map((row) => textLine(row));
 }
@@ -83,7 +89,7 @@ function lineDetailLines(line: OrderLine, enlarged = true): Buffer[] {
   const note = line.notes?.trim();
   if (note) rows.push(...wrappedLines(note, "  NOTA: "));
   if (rows.length === 0) return [];
-  return enlarged ? [CMD_DOUBLE_HEIGHT, ...rows, CMD_NORMAL_SIZE] : rows;
+  return enlarged ? [CMD_DOUBLE_HEIGHT, ...spaced(rows), CMD_NORMAL_SIZE] : rows;
 }
 
 export interface KitchenTicketParams {
@@ -104,7 +110,7 @@ function kitchenItemLines(line: OrderLine): Buffer[] {
   return [
     CMD_DOUBLE_SIZE,
     // Doppia larghezza: 24 colonne; a capo rientrato sotto il nome
-    ...wrappedLines(line.name.toLocaleUpperCase("it-IT"), `${line.quantity} x `, DOUBLE_WIDTH_COLUMNS),
+    ...spaced(wrappedLines(line.name.toLocaleUpperCase("it-IT"), `${line.quantity} x `, DOUBLE_WIDTH_COLUMNS)),
     CMD_NORMAL_SIZE,
     ...lineDetailLines(line),
   ];
@@ -181,13 +187,15 @@ function comandaFooter(params: {
   const parts: Buffer[] = [
     separatorLine(),
     CMD_DOUBLE_HEIGHT,
-    textLine(`Data: ${date}  Ora: ${time}`),
-    textLine(`Ospiti: ${params.guests}`),
-    textLine(`Articoli: ${params.itemCount}`),
-    textLine(`Operatore: ${params.operatorName}`),
+    ...spaced([
+      textLine(`Data: ${date}  Ora: ${time}`),
+      textLine(`Ospiti: ${params.guests}`),
+      textLine(`Articoli: ${params.itemCount}`),
+      textLine(`Operatore: ${params.operatorName}`),
+    ]),
   ];
   if (params.reprint) {
-    parts.push(textLine("** Reprint **"));
+    parts.push(...spaced([textLine("** Reprint **")]));
   }
   parts.push(CMD_NORMAL_SIZE);
   parts.push(fineComandaLine(), CMD_CUT);
@@ -289,15 +297,17 @@ export function buildCancelTicket(params: CancelTicketParams): Buffer {
     separatorLine(),
     CMD_DOUBLE_SIZE,
     ...items.flatMap((item) =>
-      wrappedLines(item.name.toLocaleUpperCase("it-IT"), `${item.quantity} x `, DOUBLE_WIDTH_COLUMNS),
+      spaced(wrappedLines(item.name.toLocaleUpperCase("it-IT"), `${item.quantity} x `, DOUBLE_WIDTH_COLUMNS)),
     ),
     CMD_NORMAL_SIZE,
     separatorLine(),
     CMD_DOUBLE_HEIGHT,
-    textLine(`Ora: ${new Date().toLocaleString("it-IT")}`),
-    textLine(`Operatore: ${params.operatorName}`),
-    textLine(`Autorizzato: ${params.authorizedBy}`),
-    textLine("*** VERIFICARE CON LA SALA ***"),
+    ...spaced([
+      textLine(`Ora: ${new Date().toLocaleString("it-IT")}`),
+      textLine(`Operatore: ${params.operatorName}`),
+      textLine(`Autorizzato: ${params.authorizedBy}`),
+      textLine("*** VERIFICARE CON LA SALA ***"),
+    ]),
     CMD_NORMAL_SIZE,
     CMD_CUT,
   );
