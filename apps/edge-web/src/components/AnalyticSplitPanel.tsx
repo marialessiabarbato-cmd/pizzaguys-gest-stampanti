@@ -1,14 +1,3 @@
-import {
-  DndContext,
-  DragOverlay,
-  PointerSensor,
-  useDraggable,
-  useDroppable,
-  useSensor,
-  useSensors,
-  type DragEndEvent,
-} from "@dnd-kit/core";
-import { CSS } from "@dnd-kit/utilities";
 import { Button } from "@pizzaguys/ui";
 import { useMemo, useState } from "react";
 import { createPortal } from "react-dom";
@@ -46,55 +35,49 @@ interface TableBill {
   };
 }
 
-function DraggableLine({
+/** Riga selezionabile con una casella ben visibile: si tocca per sceglierla, senza trascinare. */
+function SelectableLine({
   line,
   selected,
   onToggle,
-  large,
 }: {
   line: BillLine;
-  selected?: boolean;
-  onToggle?: (lineId: string) => void;
-  large?: boolean;
+  selected: boolean;
+  onToggle: (lineId: string) => void;
 }) {
-  const { attributes, listeners, setNodeRef, transform, isDragging } = useDraggable({
-    id: line.id,
-    disabled: line.paid === true,
-  });
-  const style = transform
-    ? { transform: CSS.Translate.toString(transform), opacity: isDragging ? 0.5 : 1 }
-    : undefined;
-
   return (
-    <div
-      ref={setNodeRef}
-      style={style}
-      {...listeners}
-      {...attributes}
-      onClick={() => {
-        if (!line.paid) onToggle?.(line.id);
-      }}
-      aria-pressed={selected ?? false}
-      className={`mb-2 rounded border bg-[hsl(var(--pg-background))] ${
-        large ? "min-h-14 p-3 text-base" : "p-2 text-sm"
-      } ${
+    <button
+      type="button"
+      disabled={line.paid === true}
+      onClick={() => onToggle(line.id)}
+      aria-pressed={selected}
+      className={`mb-2 flex min-h-14 w-full items-center gap-3 rounded-lg border p-3 text-left text-base ${
         selected
-          ? "border-[hsl(var(--pg-primary))] ring-2 ring-[hsl(var(--pg-primary))]"
-          : "border-[hsl(var(--pg-border))]"
-      } ${line.paid ? "opacity-60" : "cursor-grab active:cursor-grabbing"}`}
+          ? "border-[hsl(var(--pg-primary))] bg-[hsl(var(--pg-primary))]/10 ring-2 ring-[hsl(var(--pg-primary))]"
+          : "border-[hsl(var(--pg-border))] bg-[hsl(var(--pg-background))]"
+      } ${line.paid ? "opacity-60" : ""}`}
     >
-      <div className="font-medium">
+      <span
+        aria-hidden
+        className={`flex h-7 w-7 shrink-0 items-center justify-center rounded border-2 text-base font-bold ${
+          selected
+            ? "border-[hsl(var(--pg-primary))] bg-[hsl(var(--pg-primary))] text-white"
+            : "border-[hsl(var(--pg-border))]"
+        }`}
+      >
+        {selected ? "✓" : ""}
+      </span>
+      <span className="min-w-0 flex-1 font-medium">
         {line.quantity}× {line.name}
-      </div>
-      <div className="text-xs tabular-nums text-[hsl(var(--pg-muted-foreground))]">
+      </span>
+      <span className="shrink-0 tabular-nums text-[hsl(var(--pg-muted-foreground))]">
         € {line.lineTotal.toFixed(2)}
-      </div>
-    </div>
+      </span>
+    </button>
   );
 }
 
-function DropColumn({
-  id,
+function Column({
   title,
   lines,
   total,
@@ -102,59 +85,64 @@ function DropColumn({
   onPay,
   selectedIds,
   onToggleLine,
-  large,
+  onToggleAll,
+  onMoveHere,
+  saving,
 }: {
-  id: string;
   title: string;
   lines: BillLine[];
   total?: number;
   paid?: boolean;
   onPay?: () => void;
-  selectedIds?: Set<string>;
-  onToggleLine?: (lineId: string) => void;
-  large?: boolean;
+  selectedIds: Set<string>;
+  onToggleLine: (lineId: string) => void;
+  /** Seleziona (o deseleziona) tutte le righe della colonna. */
+  onToggleAll?: () => void;
+  /** Sposta qui le righe selezionate. */
+  onMoveHere?: () => void;
+  saving?: boolean;
 }) {
-  const { setNodeRef, isOver } = useDroppable({ id });
+  const allSelected = lines.length > 0 && lines.every((l) => selectedIds.has(l.id));
 
   return (
-    <div
-      ref={setNodeRef}
-      className={`flex flex-col rounded-lg border-2 ${
-        large ? "min-h-0 min-w-0 p-3" : "min-h-[120px] min-w-[140px] flex-1 p-2"
-      } ${
-        isOver ? "border-[hsl(var(--pg-primary))] bg-[hsl(var(--pg-muted))]/40" : "border-[hsl(var(--pg-border))]"
-      }`}
-    >
+    <div className="flex min-h-0 min-w-0 flex-col rounded-lg border-2 border-[hsl(var(--pg-border))] p-3">
       <div className="mb-2 flex items-center justify-between gap-1">
-        <h3 className={large ? "text-sm font-bold uppercase" : "text-xs font-bold uppercase"}>{title}</h3>
-        {total != null && (
-          <span className={`${large ? "text-base font-semibold" : "text-xs font-medium"} tabular-nums`}>
-            € {total.toFixed(2)}
-          </span>
-        )}
+        <h3 className="text-sm font-bold uppercase">{title}</h3>
+        {total != null && <span className="text-base font-semibold tabular-nums">€ {total.toFixed(2)}</span>}
       </div>
+      {onMoveHere && (
+        <Button className="mb-2 min-h-12 w-full text-base" disabled={saving} onClick={onMoveHere}>
+          Sposta qui ({selectedIds.size})
+        </Button>
+      )}
+      {onToggleAll && lines.length > 0 && !paid && (
+        <button
+          type="button"
+          onClick={onToggleAll}
+          className="mb-2 self-start text-sm font-medium text-[hsl(var(--pg-primary))] underline"
+        >
+          {allSelected ? "Deseleziona tutte" : "Seleziona tutte"}
+        </button>
+      )}
       <div className="min-h-0 flex-1 overflow-y-auto">
         {lines.map((line) => (
-          <DraggableLine
+          <SelectableLine
             key={line.id}
             line={line}
-            selected={selectedIds?.has(line.id)}
+            selected={selectedIds.has(line.id)}
             onToggle={onToggleLine}
-            large={large}
           />
         ))}
         {lines.length === 0 && (
-          <p className="text-center text-xs text-[hsl(var(--pg-muted-foreground))]">
-            Trascina qui o tocca una riga
-          </p>
+          <p className="py-4 text-center text-sm text-[hsl(var(--pg-muted-foreground))]">Nessuna riga</p>
         )}
       </div>
       {onPay && !paid && lines.length > 0 && (
-        <Button className={`mt-2 w-full ${large ? "h-12 text-base" : "h-10 text-xs"}`} onClick={onPay}>
+        <Button className="mt-2 h-12 w-full text-base" onClick={onPay}>
           Paga
         </Button>
       )}
-      {paid && <p className="mt-2 text-center text-xs text-green-600">Pagato ✓</p>}
+      {paid && <p className="mt-2 text-center text-sm text-green-600">Pagato ✓</p>}
     </div>
   );
 }
@@ -165,10 +153,8 @@ function SplitBoard({
   onPayCheck,
   onPayRest,
   onRomanRest,
-  large,
   onStarted,
 }: {
-  large?: boolean;
   /** Chiamata dopo aver avviato lo split (la vista grande si apre da sola). */
   onStarted?: () => void;
   bill: TableBill;
@@ -181,12 +167,10 @@ function SplitBoard({
 }) {
   const remainingCovers = bill.lines.filter((l) => l.id.startsWith("__cover_charge__")).length;
   const [restSharesInput, setRestSharesInput] = useState(String(Math.max(2, remainingCovers)));
-  const [activeId, setActiveId] = useState<string | null>(null);
-  /** Righe toccate, da spostare in un conto con un solo tocco (alternativa al trascinamento). */
+  /** Righe scelte con la casella: si spostano tutte insieme con «Sposta qui» sul conto di destinazione. */
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [saving, setSaving] = useState(false);
   const [checkCountInput, setCheckCountInput] = useState("2");
-  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 8 } }));
 
   const lineMap = useMemo(
     () => new Map([...(bill.paidLines ?? []), ...bill.lines].map((l) => [l.id, l])),
@@ -245,15 +229,16 @@ function SplitBoard({
       return next;
     });
 
-  const handleDragEnd = (event: DragEndEvent) => {
-    setActiveId(null);
-    if (!split || !event.over) return;
-
-    const lineId = String(event.active.id);
-    // Se la riga trascinata fa parte della selezione si spostano tutte le righe selezionate.
-    const ids = selected.has(lineId) ? [...selected] : [lineId];
-    moveLines(ids, String(event.over.id));
-  };
+  const toggleAll = (lines: BillLine[]) =>
+    setSelected((prev) => {
+      const next = new Set(prev);
+      const all = lines.length > 0 && lines.every((l) => next.has(l.id));
+      for (const l of lines) {
+        if (all) next.delete(l.id);
+        else next.add(l.id);
+      }
+      return next;
+    });
 
   const unassignedCovers = (columns?.unassigned ?? []).filter((l) => l.id.startsWith("__cover_charge__"));
   const openChecks = split ? split.checks.filter((c) => !c.paid) : [];
@@ -315,82 +300,62 @@ function SplitBoard({
 
   if (!columns) return null;
 
-  const activeLine = activeId ? lineMap.get(activeId) : undefined;
-
   return (
-    <DndContext
-      sensors={sensors}
-      onDragStart={(e) => setActiveId(String(e.active.id))}
-      onDragEnd={handleDragEnd}
-    >
-      <div className={large ? "flex h-full min-h-0 flex-col" : undefined}>
-      {selected.size > 0 ? (
-        <div className="mb-2 flex flex-wrap items-center gap-2 rounded-lg border border-[hsl(var(--pg-primary))] p-2">
-          <span className="text-sm font-medium">
-            {selected.size} {selected.size === 1 ? "riga" : "righe"} → sposta in:
-          </span>
-          {openChecks.map((c) => (
-            <Button
-              key={c.id}
-              variant="outline"
-              className="min-h-10"
-              disabled={saving}
-              onClick={() => moveLines([...selected], c.id)}
-            >
-              {c.label}
+    <>
+      <div className="flex h-full min-h-0 flex-col">
+      <div className="mb-3 flex flex-wrap items-center gap-2">
+        {selected.size > 0 ? (
+          <>
+            <span className="text-base font-semibold">
+              {selected.size} {selected.size === 1 ? "riga selezionata" : "righe selezionate"}
+            </span>
+            <span className="text-sm text-[hsl(var(--pg-muted-foreground))]">
+              → premi «Sposta qui» sul conto di destinazione
+            </span>
+            <Button variant="outline" className="min-h-10" onClick={() => setSelected(new Set())}>
+              Annulla selezione
             </Button>
-          ))}
-          <Button
-            variant="outline"
-            className="min-h-10"
-            disabled={saving}
-            onClick={() => moveLines([...selected], "unassigned")}
-          >
-            Non assegnato
-          </Button>
-          <Button variant="outline" className="min-h-10" onClick={() => setSelected(new Set())}>
-            Annulla
-          </Button>
-        </div>
-      ) : (
-        <div className="mb-2 flex flex-wrap items-center gap-2">
-          {unassignedCovers.length > 0 && openChecks.length > 0 && (
-            <Button variant="outline" className="min-h-10" disabled={saving} onClick={distributeCovers}>
-              Distribuisci {unassignedCovers.length} {unassignedCovers.length === 1 ? "coperto" : "coperti"} ai conti
-            </Button>
-          )}
-          <p className="text-xs text-[hsl(var(--pg-muted-foreground))]">
-            Tocca una o più righe per scegliere il conto, oppure trascinale.
-          </p>
-        </div>
-      )}
+          </>
+        ) : (
+          <>
+            {unassignedCovers.length > 0 && openChecks.length > 0 && (
+              <Button variant="outline" className="min-h-10" disabled={saving} onClick={distributeCovers}>
+                Distribuisci {unassignedCovers.length} {unassignedCovers.length === 1 ? "coperto" : "coperti"} ai conti
+              </Button>
+            )}
+            <p className="text-sm text-[hsl(var(--pg-muted-foreground))]">
+              Seleziona le righe che vuoi (anche più di una), poi premi «Sposta qui» sul conto.
+            </p>
+          </>
+        )}
+      </div>
       <div
-        className={large ? "grid min-h-0 flex-1 gap-3 pb-2" : "flex gap-2 overflow-x-auto pb-2"}
-        style={
-          large
-            ? { gridTemplateColumns: `repeat(${columns.checks.length + 1}, minmax(180px, 1fr))` }
-            : undefined
-        }
+        className="grid min-h-0 flex-1 gap-3 pb-2"
+        style={{ gridTemplateColumns: `repeat(${columns.checks.length + 1}, minmax(180px, 1fr))` }}
       >
-        <DropColumn
-          id="unassigned"
+        <Column
           title="Non assegnato"
           lines={columns.unassigned}
           selectedIds={selected}
           onToggleLine={toggleLine}
-          large={large}
+          onToggleAll={() => toggleAll(columns.unassigned)}
+          onMoveHere={selected.size > 0 ? () => moveLines([...selected], "unassigned") : undefined}
+          saving={saving}
         />
         {columns.checks.map((check) => (
-          <DropColumn
+          <Column
             key={check.id}
-            id={check.id}
             title={check.label}
             lines={check.lines}
             total={check.total}
             paid={check.paid}
             selectedIds={selected}
             onToggleLine={toggleLine}
-            large={large}
+            onToggleAll={check.paid ? undefined : () => toggleAll(check.lines)}
+            onMoveHere={
+              selected.size > 0 && !check.paid ? () => moveLines([...selected], check.id) : undefined
+            }
+            saving={saving}
             onPay={
               check.paid || check.lines.length === 0
                 ? undefined
@@ -453,11 +418,8 @@ function SplitBoard({
           </div>
         </div>
       )}
-      <DragOverlay>
-        {activeLine ? <DraggableLine line={activeLine} large={large} /> : null}
-      </DragOverlay>
       </div>
-    </DndContext>
+    </>
   );
 }
 
@@ -498,7 +460,6 @@ export function AnalyticSplitPanel(props: {
           <div className="min-h-0 flex-1 p-4">
             <SplitBoard
               {...props}
-              large
               onPayCheck={(checkId, amount) => {
                 setOpen(false);
                 props.onPayCheck(checkId, amount);
