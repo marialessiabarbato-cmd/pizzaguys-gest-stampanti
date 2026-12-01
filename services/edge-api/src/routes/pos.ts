@@ -306,6 +306,9 @@ export async function posRoutes(app: FastifyInstance) {
     );
     if (!result.ok) return reply.status(400).send({ error: result.error });
 
+    // Sconto 100% = tavolo in omaggio: anche il coperto non si paga (si ripristina annullando lo sconto).
+    if (isFullDiscount) setTableCoverWaived(req.params.id, true);
+
     if (token && !consumeDiscountToken(token, parsed.data.percent)) {
       return reply.status(500).send({ error: "Errore token sconto" });
     }
