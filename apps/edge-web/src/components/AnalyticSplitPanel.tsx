@@ -11,6 +11,7 @@ import {
 import { CSS } from "@dnd-kit/utilities";
 import { Button } from "@pizzaguys/ui";
 import { useMemo, useState } from "react";
+import { createPortal } from "react-dom";
 import { edgeApi } from "../lib/api";
 
 interface BillLine {
@@ -32,6 +33,7 @@ interface AnalyticCheck {
 
 interface TableBill {
   tableId: string;
+  tableLabel?: string;
   lines: BillLine[];
   paidLines?: BillLine[];
   total?: number;
@@ -48,10 +50,12 @@ function DraggableLine({
   line,
   selected,
   onToggle,
+  large,
 }: {
   line: BillLine;
   selected?: boolean;
   onToggle?: (lineId: string) => void;
+  large?: boolean;
 }) {
   const { attributes, listeners, setNodeRef, transform, isDragging } = useDraggable({
     id: line.id,
@@ -71,7 +75,9 @@ function DraggableLine({
         if (!line.paid) onToggle?.(line.id);
       }}
       aria-pressed={selected ?? false}
-      className={`mb-2 rounded border bg-[hsl(var(--pg-background))] p-2 text-sm ${
+      className={`mb-2 rounded border bg-[hsl(var(--pg-background))] ${
+        large ? "min-h-14 p-3 text-base" : "p-2 text-sm"
+      } ${
         selected
           ? "border-[hsl(var(--pg-primary))] ring-2 ring-[hsl(var(--pg-primary))]"
           : "border-[hsl(var(--pg-border))]"
@@ -96,6 +102,7 @@ function DropColumn({
   onPay,
   selectedIds,
   onToggleLine,
+  large,
 }: {
   id: string;
   title: string;
@@ -105,20 +112,25 @@ function DropColumn({
   onPay?: () => void;
   selectedIds?: Set<string>;
   onToggleLine?: (lineId: string) => void;
+  large?: boolean;
 }) {
   const { setNodeRef, isOver } = useDroppable({ id });
 
   return (
     <div
       ref={setNodeRef}
-      className={`flex min-h-[120px] min-w-[140px] flex-1 flex-col rounded-lg border-2 p-2 ${
+      className={`flex flex-col rounded-lg border-2 ${
+        large ? "min-h-0 min-w-0 p-3" : "min-h-[120px] min-w-[140px] flex-1 p-2"
+      } ${
         isOver ? "border-[hsl(var(--pg-primary))] bg-[hsl(var(--pg-muted))]/40" : "border-[hsl(var(--pg-border))]"
       }`}
     >
       <div className="mb-2 flex items-center justify-between gap-1">
-        <h3 className="text-xs font-bold uppercase">{title}</h3>
+        <h3 className={large ? "text-sm font-bold uppercase" : "text-xs font-bold uppercase"}>{title}</h3>
         {total != null && (
-          <span className="text-xs font-medium tabular-nums">€ {total.toFixed(2)}</span>
+          <span className={`${large ? "text-base font-semibold" : "text-xs font-medium"} tabular-nums`}>
+            € {total.toFixed(2)}
+          </span>
         )}
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto">
@@ -128,6 +140,7 @@ function DropColumn({
             line={line}
             selected={selectedIds?.has(line.id)}
             onToggle={onToggleLine}
+            large={large}
           />
         ))}
         {lines.length === 0 && (
@@ -137,7 +150,7 @@ function DropColumn({
         )}
       </div>
       {onPay && !paid && lines.length > 0 && (
-        <Button className="mt-2 h-10 w-full text-xs" onClick={onPay}>
+        <Button className={`mt-2 w-full ${large ? "h-12 text-base" : "h-10 text-xs"}`} onClick={onPay}>
           Paga
         </Button>
       )}
@@ -146,13 +159,18 @@ function DropColumn({
   );
 }
 
-export function AnalyticSplitPanel({
+function SplitBoard({
   bill,
   onUpdated,
   onPayCheck,
   onPayRest,
   onRomanRest,
+  large,
+  onStarted,
 }: {
+  large?: boolean;
+  /** Chiamata dopo aver avviato lo split (la vista grande si apre da sola). */
+  onStarted?: () => void;
   bill: TableBill;
   onUpdated: () => void;
   onPayCheck: (checkId: string, amount: number) => void;
@@ -258,6 +276,7 @@ export function AnalyticSplitPanel({
         { method: "POST", body: JSON.stringify({ checkCount }) },
       );
       onUpdated();
+      onStarted?.();
     } finally {
       setSaving(false);
     }
@@ -304,6 +323,7 @@ export function AnalyticSplitPanel({
       onDragStart={(e) => setActiveId(String(e.active.id))}
       onDragEnd={handleDragEnd}
     >
+      <div className={large ? "flex h-full min-h-0 flex-col" : undefined}>
       {selected.size > 0 ? (
         <div className="mb-2 flex flex-wrap items-center gap-2 rounded-lg border border-[hsl(var(--pg-primary))] p-2">
           <span className="text-sm font-medium">
@@ -344,13 +364,21 @@ export function AnalyticSplitPanel({
           </p>
         </div>
       )}
-      <div className="flex gap-2 overflow-x-auto pb-2">
+      <div
+        className={large ? "grid min-h-0 flex-1 gap-3 pb-2" : "flex gap-2 overflow-x-auto pb-2"}
+        style={
+          large
+            ? { gridTemplateColumns: `repeat(${columns.checks.length + 1}, minmax(180px, 1fr))` }
+            : undefined
+        }
+      >
         <DropColumn
           id="unassigned"
           title="Non assegnato"
           lines={columns.unassigned}
           selectedIds={selected}
           onToggleLine={toggleLine}
+          large={large}
         />
         {columns.checks.map((check) => (
           <DropColumn
@@ -362,6 +390,7 @@ export function AnalyticSplitPanel({
             paid={check.paid}
             selectedIds={selected}
             onToggleLine={toggleLine}
+            large={large}
             onPay={
               check.paid || check.lines.length === 0
                 ? undefined
@@ -425,8 +454,103 @@ export function AnalyticSplitPanel({
         </div>
       )}
       <DragOverlay>
-        {activeLine ? <DraggableLine line={activeLine} /> : null}
+        {activeLine ? <DraggableLine line={activeLine} large={large} /> : null}
       </DragOverlay>
+      </div>
     </DndContext>
+  );
+}
+
+/**
+ * Sulla cassa lo spazio è poco: con uno split attivo qui resta un riepilogo e un pulsante che apre
+ * la divisione dei conti a tutto schermo, con i conti affiancati e righe grandi.
+ */
+export function AnalyticSplitPanel(props: {
+  bill: TableBill;
+  onUpdated: () => void;
+  onPayCheck: (checkId: string, amount: number) => void;
+  onPayRest?: () => void;
+  onRomanRest?: (shares: number) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const { bill } = props;
+  const split = bill.analyticSplit;
+
+  if (!split) return <SplitBoard {...props} onStarted={() => setOpen(true)} />;
+
+  const unassigned = split.unassignedLineIds.length;
+  const board = open
+    ? createPortal(
+        <div className="fixed inset-0 z-50 flex flex-col bg-[hsl(var(--pg-background))]">
+          <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[hsl(var(--pg-border))] px-5 py-3">
+            <div>
+              <h2 className="text-lg font-semibold">Dividi il conto{bill.tableLabel ? ` · ${bill.tableLabel}` : ""}</h2>
+              <p className="text-sm text-[hsl(var(--pg-muted-foreground))]">
+                {unassigned > 0
+                  ? `${unassigned} ${unassigned === 1 ? "riga" : "righe"} ancora da assegnare`
+                  : "Tutte le righe sono assegnate"}
+              </p>
+            </div>
+            <Button className="min-h-12 px-8 text-base" onClick={() => setOpen(false)}>
+              Fatto
+            </Button>
+          </div>
+          <div className="min-h-0 flex-1 p-4">
+            <SplitBoard
+              {...props}
+              large
+              onPayCheck={(checkId, amount) => {
+                setOpen(false);
+                props.onPayCheck(checkId, amount);
+              }}
+              onPayRest={
+                props.onPayRest
+                  ? () => {
+                      setOpen(false);
+                      props.onPayRest?.();
+                    }
+                  : undefined
+              }
+              onRomanRest={
+                props.onRomanRest
+                  ? (shares) => {
+                      setOpen(false);
+                      props.onRomanRest?.(shares);
+                    }
+                  : undefined
+              }
+            />
+          </div>
+        </div>,
+        document.body,
+      )
+    : null;
+
+  return (
+    <div className="space-y-3">
+      <Button className="min-h-14 w-full text-base" onClick={() => setOpen(true)}>
+        Dividi i conti
+      </Button>
+      <div className="space-y-1 rounded-lg border border-[hsl(var(--pg-border))] p-3 text-sm">
+        {split.checks.map((c) => (
+          <div key={c.id} className="flex items-center justify-between gap-2">
+            <span>
+              {c.label}
+              {c.paid ? " · pagato ✓" : ""}
+            </span>
+            <span className="tabular-nums">
+              {c.lineIds.length} {c.lineIds.length === 1 ? "riga" : "righe"} · € {c.total.toFixed(2)}
+            </span>
+          </div>
+        ))}
+        <div className="flex items-center justify-between gap-2 border-t border-[hsl(var(--pg-border))] pt-1 font-medium">
+          <span>Non assegnato</span>
+          <span className="tabular-nums">
+            {unassigned} {unassigned === 1 ? "riga" : "righe"}
+          </span>
+        </div>
+      </div>
+      {board}
+    </div>
   );
 }
