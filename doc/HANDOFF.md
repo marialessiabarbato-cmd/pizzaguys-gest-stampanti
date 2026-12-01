@@ -11,6 +11,10 @@
 | 6 — Pilota Caserta | 🔄 In corso: deploy cloud, mini PC, rete/tablet, formazione | [`fasi/FASE-6.md`](fasi/FASE-6.md) |
 | 7 — Hardware reale | 🔄 In parte: stampa ESC/POS in rete testata (ST30); RT Micrelec ancora simulato | [`progetto/PIANO-OPERATIVO.md`](progetto/PIANO-OPERATIVO.md) |
 
+## Aggiornamento 1/12/2026 (branch `fix-test-3-novembre`)
+
+Split analitico usabile (schermo intero, selezione multipla), scontrino alla romana a riga unica, sconto max 20% (100% solo con PIN), incasso "da verificare" dopo timeout RT, annullo documenti con PIN responsabile. Vedi [`ANNULLO-SCONTRINO-RT.md`](ANNULLO-SCONTRINO-RT.md) e la sezione 0 di [`PROSSIMI-STEP.md`](PROSSIMI-STEP.md). Annullo automatico sull'RT bloccato finché non è noto il comando SF20.
+
 ## Repository
 
 | | |

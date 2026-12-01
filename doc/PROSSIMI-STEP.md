@@ -1,8 +1,18 @@
 # Prossimi step — checklist di validazione e todo
 
-> Da rivedere insieme. Aggiornato: **3 novembre 2026** — `main` + `fix-16ott` (fix dei test in loco, [`PIANO-FIX-16-10.md`](PIANO-FIX-16-10.md)) + `feat/desktop-windows` (app Windows, piano rete R1–R4 e R7, palmare compatto). Cronologia del fatto: [`HANDOFF.md`](HANDOFF.md).
+> Da rivedere insieme. Aggiornato: **1 dicembre 2026** — `main` + `fix-16ott` (fix dei test in loco, [`PIANO-FIX-16-10.md`](PIANO-FIX-16-10.md)) + `feat/desktop-windows` (app Windows, piano rete R1–R4 e R7, palmare compatto). Cronologia del fatto: [`HANDOFF.md`](HANDOFF.md).
 > Rete, stampanti, dispositivi e continuità hanno un piano a parte (fasi R1–R7): fatto R1, R2, R3, R4 (parte locale), R7; restano R4 remoto (richiede Cloud online), R5 (device di riserva), R6 (RT).
 > Legenda priorità: **P0** prima del pilota · **P1** consigliato per il pilota · **P2** dopo il pilota / Fase 7.
+
+---
+
+## 0. Branch `fix-test-3-novembre` (dicembre 2026)
+
+Fatto: split analitico con selezione multipla a schermo intero, scontrino "quota conto alla romana n/N", **incasso "da verificare" dopo timeout RT** e **annullo con PIN responsabile + motivo + n. annullo RT** — dettaglio in [`ANNULLO-SCONTRINO-RT.md`](ANNULLO-SCONTRINO-RT.md).
+Da fare:
+- ☐ Prova in cassa del flusso "da verificare" (finestra responsabile) e dell'annullo con PIN.
+- ☐ Comando SF20 di annullo/reso e formato risposta di `0/3/` (Micrelec/A.P.esse o traffico Zucchetti); poi abilitare `voidReceipt` sull'RT. Test reale solo a locale chiuso, mai Z da HuBbì.
+- ☐ Formula dello scontrino alla romana da confermare con il commercialista.
 
 ---
 
