@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { printerHostSchema, updatePrinterSchema } from "./edge.js";
+import { analyticSplitSchema, printerHostSchema, updatePrinterSchema } from "./edge.js";
 
 describe("printerHostSchema", () => {
   it.each(["192.168.123.100", "10.0.0.1", "127.0.0.1", "stampante-cucina", "printer.local"])(
@@ -29,5 +29,30 @@ describe("updatePrinterSchema", () => {
   it("rifiuta porte fuori intervallo", () => {
     expect(updatePrinterSchema.safeParse({ port: 0 }).success).toBe(false);
     expect(updatePrinterSchema.safeParse({ port: 70000 }).success).toBe(false);
+  });
+});
+
+describe("analyticSplitSchema", () => {
+  const checkId = "7f9c1c2e-3b4a-4d5e-8f60-123456789abc";
+  const lineId = "0b1f6a52-9d3c-4e7a-a1b2-c3d4e5f60718";
+
+  it("accetta righe coperto per persona e singole unità (non solo UUID)", () => {
+    const parsed = analyticSplitSchema.safeParse({
+      checks: [
+        { id: checkId, label: "Conto 1", lineIds: ["__cover_charge__#1", `${lineId}#u2`, lineId] },
+        { id: "8a0d2d3f-4c5b-4e6f-9071-23456789abcd", label: "Conto 2", lineIds: ["__cover_charge__#2"] },
+      ],
+    });
+    expect(parsed.success).toBe(true);
+  });
+
+  it("rifiuta id di riga vuoti", () => {
+    const parsed = analyticSplitSchema.safeParse({
+      checks: [
+        { id: checkId, label: "Conto 1", lineIds: [""] },
+        { id: "8a0d2d3f-4c5b-4e6f-9071-23456789abcd", label: "Conto 2", lineIds: [] },
+      ],
+    });
+    expect(parsed.success).toBe(false);
   });
 });

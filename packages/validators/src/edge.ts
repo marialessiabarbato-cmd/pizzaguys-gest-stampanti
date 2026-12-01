@@ -241,7 +241,9 @@ export const analyticSplitSchema = z.object({
       z.object({
         id: z.string().uuid(),
         label: z.string().min(1).max(40),
-        lineIds: z.array(z.string().uuid()),
+        // Non solo UUID: in split analitico ci sono righe coperto ("__cover_charge__#1") e singole
+        // unità ("<uuid>#u1"). La route verifica comunque che ogni id esista nel conto.
+        lineIds: z.array(z.string().min(1).max(100)),
       }),
     )
     .min(2)
