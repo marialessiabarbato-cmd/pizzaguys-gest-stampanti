@@ -90,8 +90,10 @@ export class AxonFpidFiscal {
   async emitZReport(): Promise<ZReportResult> {
     return {
       success: false,
+      unsupported: true,
       error:
-        "Chiusura fiscale dall'RT non ancora abilitata in HuBbì: eseguila dal pannello dell'RT finché non è confermata",
+        "Chiusura fiscale dall'RT non ancora abilitata in HuBbì: eseguila dal pannello dell'RT " +
+        "e inserisci qui il numero della chiusura Z",
     };
   }
 

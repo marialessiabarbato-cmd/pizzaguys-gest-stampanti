@@ -6,7 +6,7 @@ import type { FiscalOrderInput } from "../types.js";
 import { AxonFpidFiscal } from "./fiscal.js";
 import { startFakeRt } from "./fake-rt.js";
 import { describeFailure, isCompleteResponse, parseResponseXml } from "./response.js";
-import { buildReceiptLines, sanitizeDescription, Sf20BuildError } from "./sf20.js";
+import { buildReceiptLines, fitLinesToTotal, sanitizeDescription, Sf20BuildError } from "./sf20.js";
 
 const order = (over: Partial<FiscalOrderInput> = {}): FiscalOrderInput => ({
   locationId: "loc1",
@@ -61,6 +61,67 @@ describe("sf20", () => {
       buildReceiptLines(order({ paymentSplits: [{ paymentMethod: "CASH", amount: 15 }] })),
     ).toThrow(/diversi dal totale/);
     expect(() => buildReceiptLines(order({ paymentMethod: "OTHER" }))).toThrow(/non supportato/);
+  });
+
+  it("sconto in euro: niente riga negativa, lo sconto va sui prezzi e il totale quadra", () => {
+    // Come lo manda la cassa: righe + riga "Sconto" negativa, pagamento del netto.
+    const lines = buildReceiptLines(
+      order({
+        lines: [
+          { name: "Margherita", quantity: 2, unitPrice: 6.5, vatRate: 10 },
+          { name: "Coca Cola 33cl", quantity: 1, unitPrice: 3, vatRate: 10 },
+          { name: "Sconto", quantity: 1, unitPrice: -2, vatRate: 10 },
+        ],
+        paymentSplits: [{ paymentMethod: "CASH", amount: 14 }],
+      }),
+    );
+    expect(lines.some((l) => l.includes("/-"))).toBe(false);
+    // 16,00 - 2,00 di sconto: 13,00 → 11,38 e 3,00 → 2,62 (in proporzione), totale 14,00
+    expect(lines).toEqual([
+      "3/S/Margherita//2/5.69/1/10///0/",
+      "3/S/Coca Cola 33cl//1/2.62/1/10///0/",
+      "U/",
+      "5/1/14.00////PC//",
+    ]);
+  });
+
+  it("arrotondamento ai 5 centesimi e prezzi riscalati: righe divise per quadrare al centesimo", () => {
+    // 3 × 4,33 = 12,99 incassati 13,00 (arrotondamento della cassa)
+    const lines = buildReceiptLines(
+      order({
+        lines: [{ name: "Birra", quantity: 3, unitPrice: 4.33, vatRate: 10 }],
+        paymentSplits: [{ paymentMethod: "POS", amount: 13 }],
+      }),
+    );
+    expect(lines).toEqual(["3/S/Birra//2/4.33/1/10///0/", "3/S/Birra//1/4.34/1/10///0/", "U/", "5/4/13.00////PE//"]);
+  });
+
+  it("le righe a 0 € (omaggio) non vanno sull'RT", () => {
+    const items = fitLinesToTotal([
+      { name: "Pizza", quantity: 1, unitPrice: 8, vatRate: 10 },
+      { name: "Caffe omaggio", quantity: 1, unitPrice: 0, vatRate: 10 },
+    ]);
+    expect(items).toEqual([{ name: "Pizza", quantity: 1, unitCents: 800, vatRate: 10 }]);
+  });
+
+  it("la somma delle righe è sempre uguale all'incassato", () => {
+    for (let n = 0; n < 200; n++) {
+      const src = Array.from({ length: 1 + (n % 6) }, (_, i) => ({
+        name: `P${i}`,
+        quantity: 1 + ((n + i) % 5),
+        unitPrice: Math.round((3 + ((n * 7 + i * 13) % 900) / 100) * 100) / 100,
+        vatRate: 10,
+      }));
+      const gross = src.reduce((s, l) => s + Math.round(l.quantity * l.unitPrice * 100), 0);
+      const discount = n % 3 === 0 ? Math.min(500, gross - 100) : 0;
+      const withDiscount = discount
+        ? [...src, { name: "Sconto", quantity: 1, unitPrice: -discount / 100, vatRate: 10 }]
+        : src;
+      const target = Math.ceil((gross - discount) / 5) * 5;
+      const items = fitLinesToTotal(withDiscount, target);
+      expect(items.reduce((s, it) => s + it.quantity * it.unitCents, 0)).toBe(target);
+      expect(items.every((it) => it.unitCents > 0 && Number.isInteger(it.quantity))).toBe(true);
+    }
   });
 
   it("ripulisce le descrizioni", () => {
@@ -153,5 +214,6 @@ describe("AxonFpidFiscal con RT finto", () => {
     const z = await new AxonFpidFiscal({ dir }).emitZReport();
     expect(z.success).toBe(false);
     expect(z.error).toContain("non ancora abilitata");
+    expect(z.unsupported).toBe(true);
   });
 });

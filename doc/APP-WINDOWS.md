@@ -27,5 +27,37 @@ Firewall: nella versione ZIP `extras/Apri-porte-firewall.bat` (come amministrato
 ## Da verificare sul PC reale (Windows 10 LTSC 1809)
 - L'app parte e il modulo SQLite si carica.
 - Stampanti di rete (porta 9100) raggiungibili; i tablet aprono il palmare.
-- Il fiscale resta mock finché non c'è l'RT.
+- Il fiscale resta mock finché in `edge.env` non si imposta `FISCAL_BRIDGE_MODE=axonfpid` (sotto).
 - Installatore non firmato: SmartScreen chiede "Esegui comunque".
+
+## Stampante fiscale (RT)
+La cassa non parla direttamente con la Hydra II RT: scrive ogni scontrino come file di comandi SF20
+nella cartella di ascolto di **axonFPiD** (il Server di Stampa installato sul PC del locale) e legge
+la risposta `Response_<nome>.xml` che axonFPiD scrive nella stessa cartella.
+
+    Cassa / palmare → Edge (app Windows) → file .TXT in CARTELLA_STAMPA → axonFPiD → RT
+                                         ← Response_<nome>.xml          ←
+
+Per attivarla, in `edge.env`:
+
+    FISCAL_BRIDGE_MODE=axonfpid
+    AXONFPID_DIR=C:\AXONFPID_PRO_V7\CARTELLA_STAMPA
+
+poi chiudi e riapri l'app. axonFPiD deve essere avviato (o la cartella raggiungibile in rete se gira su
+un altro PC). Se `AXONFPID_DIR` manca l'Edge non parte e il motivo è nel log `edge-AAAA-MM-GG.log`.
+
+Cosa fa oggi:
+- **Scontrino**: righe, sottototale e pagamenti (contanti, POS/Satispay, buono pasto, misti). Lo sconto
+  in euro e i centesimi di arrotondamento sono distribuiti sui prezzi delle righe, così righe e
+  pagamenti quadrano al centesimo (l'RT rifiuta prezzi negativi o totali diversi). Quando sarà noto il
+  comando SF20 di sconto si potrà stampare una riga "Sconto" separata.
+- **Timeout**: se l'RT non risponde entro `AXONFPID_TIMEOUT_MS` l'incasso resta "da verificare" e
+  non viene mai ripetuto da solo ([`ANNULLO-SCONTRINO-RT.md`](ANNULLO-SCONTRINO-RT.md)).
+- **Chiusura Z**: si esegue dal pannello dell'RT; nella chiusura giornaliera la cassa chiede il
+  numero della Z e lo registra, così la giornata si chiude e va al Cloud. HuBbì non invia mai la Z.
+- **Non ancora abilitati** (serve il protocollo ufficiale o una prova controllata): annullo/reso
+  automatico, fattura, apertura cassetto. Il conto a 0 € (omaggio) non va all'RT.
+
+Prima del servizio: prova a locale chiuso con il titolare, importo minimo, poi annullo dal pannello
+dell'RT. I campi SF20 marcati "DA VERIFICARE" in `services/hardware-bridge/src/axonfpid/sf20.ts`
+(reparti per aliquota, flag servizio, lunghezza descrizione) vanno confermati in quella prova.

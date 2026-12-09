@@ -113,11 +113,13 @@ export async function closureRoutes(app: FastifyInstance) {
       closureDate,
       cashSessions: summarizeBusinessDay(app.edgeDb, closureDate),
       zReportIssued: getZReportToday() != null,
+      // RT reale: la Z si esegue dal pannello dell'RT e qui se ne registra il numero.
+      zManual: hardware.fiscalDevice === "axonfpid",
       theoretical: getDayTheoretical(app.edgeDb, closureDate),
     };
   });
 
-  app.post("/api/closure/z-report", async (req, reply) => {
+  app.post<{ Body: { manualZNumber?: unknown } | undefined }>("/api/closure/z-report", async (req, reply) => {
     const pre = await app.inject({ method: "GET", url: "/api/closure/pre-check" });
     const check = JSON.parse(pre.body) as { canClose: boolean; blockers: string[] };
     if (!check.canClose) {
@@ -125,15 +127,33 @@ export async function closureRoutes(app: FastifyInstance) {
     }
 
     const result = await hardware.emitZReport();
-    if (!result.success || result.zNumber == null) {
+    let zNumber = result.zNumber;
+    let manual = false;
+    if (!result.success && result.unsupported) {
+      // RT reale: la Z non parte da qui. Il responsabile la esegue dal pannello dell'RT e
+      // inserisce il numero stampato, così la giornata si può chiudere e sincronizzare.
+      const raw = req.body?.manualZNumber;
+      const n = typeof raw === "string" ? Number(raw.trim()) : raw;
+      if (raw == null || raw === "") {
+        return reply.status(409).send({
+          error: result.error ?? "Esegui la chiusura Z dal pannello dell'RT e inserisci il numero",
+          code: "Z_MANUAL_REQUIRED",
+        });
+      }
+      if (typeof n !== "number" || !Number.isInteger(n) || n < 1 || n > 99_999) {
+        return reply.status(400).send({ error: "Numero di chiusura Z non valido", code: "Z_MANUAL_INVALID" });
+      }
+      zNumber = n;
+      manual = true;
+    } else if (!result.success || zNumber == null) {
       return reply.status(500).send({ error: result.error ?? "Errore Z-report" });
     }
 
-    setZReportToday(result.zNumber);
+    setZReportToday(zNumber);
     const theoretical = getDayTheoretical(app.edgeDb, todayKey());
     const dailyReport = await writeDailyReportFiles(app, {
       printedBy: "Cassa",
-      zNumber: result.zNumber,
+      zNumber,
       closureDate: todayKey(),
     });
 
@@ -141,7 +161,9 @@ export async function closureRoutes(app: FastifyInstance) {
       operation: "Z_REPORT_ISSUED",
       severity: "INFO",
       nextState: {
-        zNumber: result.zNumber,
+        zNumber,
+        // true = Z eseguita dal pannello dell'RT, numero inserito in cassa
+        manual,
         date: todayKey(),
         theoretical,
         dailyReportTxt: dailyReport.txtPath,
@@ -149,13 +171,14 @@ export async function closureRoutes(app: FastifyInstance) {
     });
 
     await mkdir(PRINT_DIR, { recursive: true });
-    const reportPath = join(PRINT_DIR, `${Date.now()}-z-report-${result.zNumber}.json`);
+    const reportPath = join(PRINT_DIR, `${Date.now()}-z-report-${zNumber}.json`);
     await writeFile(
       reportPath,
       JSON.stringify(
         {
-          mock: true,
-          zNumber: result.zNumber,
+          mock: !manual,
+          source: manual ? "RT_PANNELLO" : "BRIDGE",
+          zNumber,
           date: todayKey(),
           theoretical,
           dailyReport: dailyReport.snapshot,
@@ -167,7 +190,8 @@ export async function closureRoutes(app: FastifyInstance) {
 
     return {
       ok: true,
-      zNumber: result.zNumber,
+      zNumber,
+      manual,
       reportPath,
       dailyReportPath: dailyReport.txtPath,
       dailyReportHtml: dailyReport.htmlPath,

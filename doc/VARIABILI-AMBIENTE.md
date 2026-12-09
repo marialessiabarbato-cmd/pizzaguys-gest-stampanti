@@ -51,7 +51,11 @@ sotto mano c'è il file locale `VARIABILI-SISTEMA.local.md`, ignorato da git (ve
 | `EDGE_API_HOST` | ⚙️ | `0.0.0.0` | Interfaccia di ascolto: `0.0.0.0` serve per palmari e telefoni in LAN |
 | `EDGE_DB_PATH` | ⚙️ | `./tmp/edge.sqlite` | In sviluppo lo script `dev` la fissa a `tmp/edge.sqlite` nella radice; mini PC: `/var/lib/pizzaguys/edge.sqlite` |
 | `MOCK_PRINT_DIR` | ⚙️ | `./tmp/prints` | Ticket simulati e scontrino fiscale mock |
-| `HARDWARE_BRIDGE_MODE` | ⚙️ | `mock` | `network` = ticket ESC/POS via TCP all'IP:porta di ogni stampante. Fiscale, Z e cassetto restano mock |
+| `HARDWARE_BRIDGE_MODE` | ⚙️ | `mock` | `network` = ticket ESC/POS via TCP all'IP:porta di ogni stampante. Il fiscale dipende da `FISCAL_BRIDGE_MODE` |
+| `FISCAL_BRIDGE_MODE` | ⚙️ | `mock` | `axonfpid` = scontrini sulla Hydra II RT tramite la cartella di ascolto di axonFPiD ([`APP-WINDOWS.md`](APP-WINDOWS.md#stampante-fiscale-rt)). Chiusura Z dal pannello dell'RT con numero inserito in cassa; annullo, fattura e cassetto non ancora abilitati |
+| `AXONFPID_DIR` | con `axonfpid` | — | Cartella di ascolto di axonFPiD, es. `C:\AXONFPID_PRO_V7\CARTELLA_STAMPA`. Senza, l'Edge non parte |
+| `AXONFPID_TIMEOUT_MS` | ⚙️ | `25000` | Attesa della risposta dell'RT; oltre, l'incasso resta "da verificare" ([`ANNULLO-SCONTRINO-RT.md`](ANNULLO-SCONTRINO-RT.md)) |
+| `AXONFPID_IDENT_LINE` | ⚙️ | — | Riga di identificazione SF20 all'inizio di ogni scontrino (da verificare, di norma vuota) |
 | `PRINTER_STATUS_CHECK` | ⚙️ | `on` | Solo con `network`: legge lo stato della stampante (DLE EOT: carta, coperchio, errore) prima di ogni stampa e ogni 30 s. `off` se una stampante non Epson-compatibile dà problemi |
 | `PRINTER_DISCOVERY` | ⚙️ | `on` | Solo con `network`: se una stampante non risponde, l'Edge cerca sulla rete locale (porta 9100) il suo MAC e, se ha cambiato IP, aggiorna da solo l'indirizzo. `off` per disattivare la ricerca |
 | `EDGE_MDNS_NAME` | ⚙️ | `pizzaguys-cassa` (app Windows), `pizzaguys-dev` (sviluppo) | Nome fisso in rete locale (mDNS): palmari e KDS si collegano a `http://pizzaguys-cassa.local:5174` anche se il PC cassa cambia IP. `off` per disattivarlo |

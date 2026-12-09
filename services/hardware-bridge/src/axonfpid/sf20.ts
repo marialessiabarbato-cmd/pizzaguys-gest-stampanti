@@ -66,6 +66,93 @@ export function sanitizeDescription(text: string, maxLength: number): string {
   return (ascii || "ARTICOLO").slice(0, maxLength).trim();
 }
 
+/** Riga pronta per l'RT: prezzo unitario in centesimi, quantità intera quando possibile. */
+export interface Sf20Item {
+  name: string;
+  quantity: number;
+  unitCents: number;
+  vatRate: number;
+}
+
+/**
+ * Scarto ammesso tra righe e pagamenti dovuto agli arrotondamenti della cassa: totale
+ * arrotondato ai 5 centesimi (fino a 4 cent) e prezzi unitari riscalati al centesimo
+ * (mezzo centesimo per unità). Oltre questo scarto i dati non quadrano davvero.
+ */
+function roundingToleranceCents(lines: FiscalOrderInput["lines"]): number {
+  const units = lines.reduce((s, l) => s + Math.ceil(Math.abs(l.quantity)), 0);
+  return 5 + Math.ceil(units / 2);
+}
+
+/**
+ * Prepara le righe per l'RT in modo che la loro somma sia ESATTAMENTE quella incassata.
+ *
+ * La cassa manda lo sconto in euro come riga negativa ("Sconto") e prezzi unitari
+ * riscalati e arrotondati: l'RT rifiuta i prezzi negativi o a zero e un documento in cui
+ * righe e pagamenti differiscono anche di un centesimo. Finché il comando SF20 di sconto
+ * non è noto, lo sconto e i centesimi di arrotondamento vengono distribuiti sulle righe in
+ * proporzione al loro importo (metodo dei resti più grandi). Se una riga con quantità > 1
+ * non si divide in parti uguali diventa due righe (es. 2 × 6,33 e 1 × 6,34). Le righe che
+ * restano a 0 € (piatti in omaggio) non vanno sull'RT.
+ *
+ * @param targetCents totale incassato; se assente vale la somma delle righe (sconti compresi).
+ */
+export function fitLinesToTotal(lines: FiscalOrderInput["lines"], targetCents?: number): Sf20Item[] {
+  for (const l of lines) {
+    if (!Number.isFinite(l.quantity) || !Number.isFinite(l.unitPrice) || !(l.quantity > 0)) {
+      throw new Sf20BuildError(`Riga non valida: ${l.name}`);
+    }
+  }
+  const positive = lines
+    .map((l) => ({ line: l, cents: Math.round(l.quantity * cents(l.unitPrice)) }))
+    .filter((x) => x.cents > 0);
+  if (positive.length === 0) throw new Sf20BuildError("Scontrino senza righe con importo");
+
+  const netCents = lines.reduce((s, l) => s + Math.round(l.quantity * cents(l.unitPrice)), 0);
+  const target = targetCents ?? netCents;
+  if (!(target > 0)) throw new Sf20BuildError("Totale dello scontrino nullo o negativo");
+  if (Math.abs(target - netCents) > roundingToleranceCents(lines)) {
+    throw new Sf20BuildError(
+      `Pagamenti (${(target / 100).toFixed(2)}) diversi dal totale righe (${(netCents / 100).toFixed(2)})`,
+    );
+  }
+
+  // Ripartizione del totale sulle righe positive, al centesimo.
+  const positiveCents = positive.reduce((s, x) => s + x.cents, 0);
+  const shares = positive.map((x, i) => {
+    const exact = (x.cents * target) / positiveCents;
+    return { i, cents: Math.floor(exact), frac: exact - Math.floor(exact) };
+  });
+  let rest = target - shares.reduce((s, x) => s + x.cents, 0);
+  for (const share of [...shares].sort((a, b) => b.frac - a.frac || a.i - b.i)) {
+    if (rest <= 0) break;
+    share.cents += 1;
+    rest -= 1;
+  }
+
+  const items: Sf20Item[] = [];
+  for (const share of shares) {
+    const { line } = positive[share.i]!;
+    const amount = share.cents;
+    if (amount <= 0) continue;
+    const q = line.quantity;
+    if (!Number.isInteger(q)) {
+      // Quantità frazionaria (es. a peso): una riga sola con l'importo esatto.
+      items.push({ name: line.name, quantity: 1, unitCents: amount, vatRate: line.vatRate });
+      continue;
+    }
+    const unit = Math.floor(amount / q);
+    const extra = amount - unit * q; // unità che costano un centesimo in più
+    if (unit > 0 && q - extra > 0) {
+      items.push({ name: line.name, quantity: q - extra, unitCents: unit, vatRate: line.vatRate });
+    }
+    if (extra > 0) {
+      items.push({ name: line.name, quantity: extra, unitCents: unit + 1, vatRate: line.vatRate });
+    }
+  }
+  return items;
+}
+
 /** Righe SF20 di un documento commerciale (scontrino). Una riga per comando. */
 export function buildReceiptLines(
   order: FiscalOrderInput,
@@ -83,40 +170,41 @@ export function buildReceiptLines(
     throw new Sf20BuildError("Scontrino senza righe");
   }
 
+  const splits =
+    order.paymentSplits && order.paymentSplits.length > 0 ? order.paymentSplits : undefined;
+  const items = fitLinesToTotal(
+    order.lines,
+    splits ? splits.reduce((s, p) => s + cents(p.amount), 0) : undefined,
+  );
+
   const out: string[] = [];
   if (config.identLine) out.push(config.identLine);
 
   let totalCents = 0;
-  for (const line of order.lines) {
-    const reparto = config.repartoByVat[line.vatRate];
+  for (const item of items) {
+    const reparto = config.repartoByVat[item.vatRate];
     if (reparto === undefined) {
-      throw new Sf20BuildError(`Nessun reparto RT per l'aliquota IVA ${line.vatRate}%`);
+      throw new Sf20BuildError(`Nessun reparto RT per l'aliquota IVA ${item.vatRate}%`);
     }
-    if (!(line.quantity > 0) || !(line.unitPrice > 0)) {
-      throw new Sf20BuildError(`Riga non valida: ${line.name}`);
-    }
-    totalCents += Math.round(line.quantity * cents(line.unitPrice));
-    const descr = sanitizeDescription(line.name, config.maxDescriptionLength);
+    totalCents += item.quantity * item.unitCents;
+    const descr = sanitizeDescription(item.name, config.maxDescriptionLength);
     out.push(
-      `3/S/${descr}//${formatQuantity(line.quantity)}/${formatPrice(line.unitPrice)}/${reparto}/${line.vatRate}///${config.serviceFlag}/`,
+      `3/S/${descr}//${formatQuantity(item.quantity)}/${formatPrice(item.unitCents / 100)}/${reparto}/${item.vatRate}///${config.serviceFlag}/`,
     );
   }
 
   out.push("U/");
 
-  const splits =
-    order.paymentSplits && order.paymentSplits.length > 0
-      ? order.paymentSplits
-      : [
-          {
-            paymentMethod: order.paymentMethod,
-            amount: totalCents / 100,
-            amountReceived: order.amountReceived,
-          },
-        ];
+  const payments = splits ?? [
+    {
+      paymentMethod: order.paymentMethod,
+      amount: totalCents / 100,
+      amountReceived: order.amountReceived,
+    },
+  ];
 
   let paidCents = 0;
-  for (const split of splits) {
+  for (const split of payments) {
     const pay = (PAYMENTS as Record<string, { n: number; type: string; sub: string } | undefined>)[
       split.paymentMethod
     ];

@@ -16,5 +16,8 @@
 Per abilitarlo serve il comando SF20 di annullo/reso (da Micrelec/A.P.esse o da una cattura del traffico di Zucchetti). Procedura di prova, solo a locale chiuso e con OK del titolare: scontrino minimo → annullo → verifica sul display/rapporto RT. Mai inviare Z da HuBbì.
 Anche la lettura dell'ultimo documento (`0/3/`) non ha un formato di risposta documentato: finché non lo è, la verifica resta manuale.
 
+## Chiusura Z con l'RT
+Con `FISCAL_BRIDGE_MODE=axonfpid` HuBbì non invia la Z: si esegue dal pannello dell'RT e nella chiusura giornaliera si inserisce il numero stampato (`POST /api/closure/z-report` con `manualZNumber`; senza numero risponde `409 Z_MANUAL_REQUIRED`). Il numero finisce nel report, nell'audit (`manual: true`) e nella chiusura inviata al Cloud.
+
 ## Da confermare
 - Formula dello scontrino "alla romana" con il commercialista.
