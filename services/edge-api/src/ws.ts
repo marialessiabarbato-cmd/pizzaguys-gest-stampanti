@@ -301,41 +301,12 @@ export function registerWebSocket(app: FastifyInstance, _clients: Set<WsClient>)
             break;
           }
           case "TRIGGER_FISCAL_RECEIPT": {
-            const payload = msg.payload as {
-              tableId: string;
-              paymentMethod: "CASH" | "POS" | "MEAL_VOUCHER" | "SATISPAY" | "OTHER";
-              amountReceived?: number;
-              operatorId?: string;
-              operatorName?: string;
-            };
-            const fiscalTable = app.edgeDb
-              .select()
-              .from(tables)
-              .where(eq(tables.id, payload.tableId))
-              .get();
-            const roman = getRomanSplit(payload.tableId);
-            const result = await executeTablePayment({
-              edgeDb: app.edgeDb,
-              tableId: payload.tableId,
-              locationId: state?.locationId ?? "unknown",
-              paymentMethod: payload.paymentMethod,
-              amountReceived: payload.amountReceived,
-              splitMode: roman ? "ROMAN" : "FULL",
-              operatorId: payload.operatorId ?? "ws",
-              operatorName: payload.operatorName ?? "Cassa",
-              tableLabel: fiscalTable?.label ?? payload.tableId,
-              isVirtual: fiscalTable?.isVirtual,
-              virtualType: fiscalTable?.virtualType,
-            });
-            if (!result.ok) {
-              reply("RECEIPT_ERROR", { success: false, errorMessage: result.error });
-              break;
-            }
-            reply("RECEIPT_SUCCESS", {
-              tableId: payload.tableId,
-              receiptId: result.receipt.id,
-              success: true,
-              change: result.change,
+            // Comando delle prime versioni, non usato da nessuna app: emetteva lo scontrino senza
+            // i controlli dell'incasso dalla cassa (split, validazione dati). Con l'RT reale ogni
+            // scontrino è un documento fiscale, quindi si passa solo dalla cassa (POST /pay).
+            reply("RECEIPT_ERROR", {
+              success: false,
+              errorMessage: "Scontrino da emettere dalla cassa: comando non più supportato",
             });
             break;
           }

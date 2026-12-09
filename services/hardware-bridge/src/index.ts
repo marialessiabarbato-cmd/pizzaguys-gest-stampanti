@@ -29,6 +29,7 @@ import type { HardwareBridge, HardwareBridgeConfig } from "./types.js";
 /** Stampa come la base (mock o rete), emissione fiscale tramite l'RT. */
 function withFiscal(base: HardwareBridge, fiscal: AxonFpidFiscal): HardwareBridge {
   return {
+    fiscalDevice: "axonfpid",
     printEscPos: (...args) => base.printEscPos(...args),
     getPrinterStatus: (...args) => base.getPrinterStatus(...args),
     emitReceipt: (order) => fiscal.emitReceipt(order),

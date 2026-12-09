@@ -35,6 +35,8 @@ interface PreCheck {
   closureDate?: string;
   cashSessions?: DaySessions;
   zReportIssued: boolean;
+  /** RT reale: la Z si esegue dal pannello dell'RT e qui se ne inserisce il numero. */
+  zManual?: boolean;
   theoretical: Theoretical;
 }
 
@@ -87,6 +89,8 @@ export function ClosureWizard({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [zNumber, setZNumber] = useState<number | null>(null);
+  const [zManualDone, setZManualDone] = useState(false);
+  const [manualZInput, setManualZInput] = useState("");
   const [reconcile, setReconcile] = useState<ReconcileResult | null>(null);
   const [completeResult, setCompleteResult] = useState<CompleteResult | null>(null);
   const [csvLoading, setCsvLoading] = useState(false);
@@ -105,10 +109,12 @@ export function ClosureWizard({
     setLoading(true);
     setError("");
     try {
-      const result = await edgeApi<{ zNumber: number }>("/api/closure/z-report", {
+      const result = await edgeApi<{ zNumber: number; manual?: boolean }>("/api/closure/z-report", {
         method: "POST",
+        body: preCheck?.zManual ? JSON.stringify({ manualZNumber: manualZInput.trim() }) : undefined,
       });
       setZNumber(result.zNumber);
+      setZManualDone(result.manual === true);
       setStep("reconcile");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Errore Z");
@@ -244,16 +250,35 @@ export function ClosureWizard({
               </div>
             )}
 
+            {preCheck.zManual && (
+              <div className="space-y-2 rounded-lg border border-[hsl(var(--pg-border))] p-3 text-sm">
+                <p className="font-medium">Chiusura Z sulla stampante fiscale</p>
+                <p className="text-xs text-[hsl(var(--pg-muted-foreground))]">
+                  Esegui la chiusura Z dal pannello dell'RT, poi scrivi qui il numero di chiusura
+                  stampato sul rapporto.
+                </p>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  pattern="[0-9]*"
+                  className="h-11 w-full rounded-lg border border-[hsl(var(--pg-border))] bg-transparent px-3 text-base tabular-nums"
+                  placeholder="Numero chiusura Z"
+                  value={manualZInput}
+                  onChange={(e) => setManualZInput(e.target.value.replace(/[^0-9]/g, ""))}
+                />
+              </div>
+            )}
+
             <div className="flex gap-2">
               <Button variant="outline" className="flex-1" onClick={onClose}>
                 Annulla
               </Button>
               <Button
                 className="flex-1"
-                disabled={!preCheck.canClose || loading}
+                disabled={!preCheck.canClose || loading || (preCheck.zManual === true && !manualZInput)}
                 onClick={() => void emitZ()}
               >
-                Emetti Z mock
+                {preCheck.zManual ? "Registra chiusura Z" : "Emetti Z mock"}
               </Button>
             </div>
           </div>
@@ -263,7 +288,9 @@ export function ClosureWizard({
           <div className="space-y-4">
             {zNumber != null && (
               <p className="text-sm text-[hsl(var(--pg-muted-foreground))]">
-                Z mock #{zNumber} emessa — report in tmp/prints/
+                {zManualDone
+                  ? `Chiusura Z n. ${zNumber} dell'RT registrata`
+                  : `Z mock #${zNumber} emessa — report in tmp/prints/`}
               </p>
             )}
 

@@ -52,6 +52,11 @@ export interface VoidReceiptResult {
 export interface ZReportResult {
   success: boolean;
   zNumber?: number;
+  /**
+   * La chiusura Z non si può inviare da qui (es. RT reale con comando non ancora confermato):
+   * va eseguita dal pannello dell'RT e il suo numero si registra a mano in cassa.
+   */
+  unsupported?: boolean;
   error?: string;
 }
 
@@ -62,6 +67,8 @@ export interface PrintTarget {
 }
 
 export interface HardwareBridge {
+  /** Dispositivo fiscale in uso: "axonfpid" = RT reale tramite axonFPiD. Assente = simulato. */
+  readonly fiscalDevice?: "mock" | "axonfpid";
   printEscPos(
     printerId: string,
     payload: Buffer,
