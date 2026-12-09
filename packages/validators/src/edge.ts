@@ -50,9 +50,16 @@ export const createPrinterSchema = z.object({
   host: printerHostSchema.optional(),
   port: z.number().int().min(1).max(65535).optional(),
   enabled: z.boolean().optional(),
+  /** Stampante di riserva (stesso Edge); null per toglierla. */
+  fallbackPrinterId: z.string().min(1).nullable().optional(),
 });
 
 export const updatePrinterSchema = createPrinterSchema.partial();
+
+export const reprintJobSchema = z.object({
+  /** Stampante su cui ristampare; se assente quella originale. */
+  printerId: z.string().min(1).optional(),
+});
 
 export const categoryRoutingSchema = z.object({
   categoryId: z.string().uuid(),
@@ -134,6 +141,16 @@ export const stornoLineSchema = z.object({
   quantity: z.number().int().positive().optional(),
 });
 
+/** Storno di più righe già inviate in un colpo solo (quantità: tutto il residuo di ogni riga). */
+export const stornoBatchSchema = z.object({
+  lines: z
+    .array(z.object({ orderId: z.string().min(1), lineId: z.string().uuid() }))
+    .min(1)
+    .max(100),
+  operatorId: z.string().min(1),
+  operatorName: z.string().min(1),
+});
+
 export const setLinePriceSchema = z.object({
   tableId: z.string().min(1),
   lineId: z.string().uuid(),
@@ -155,7 +172,8 @@ export const setLinePriceSchema = z.object({
 
 export const authorizeDiscountSchema = z.object({
   managerPin: z.string().regex(/^[0-9]{4}$/),
-  discountPercent: z.number().min(1).max(100),
+  // Decimali ammessi (es. 0,75%)
+  discountPercent: z.number().min(0.01).max(100),
 });
 
 export const callCourseSchema = z.object({
@@ -180,6 +198,8 @@ export const payTableSchema = z
     documentType: z.enum(["RECEIPT", "INVOICE", "TRAINING"]).default("RECEIPT"),
     invoiceCustomer: invoiceCustomerSchema.optional(),
     fullMealReceipt: z.boolean().optional().default(false),
+    /** Completa un incasso il cui scontrino è già uscito sull'RT (confermato da un responsabile). */
+    resumePendingId: z.string().uuid().optional(),
   })
   .superRefine((data, ctx) => {
     if (!data.paymentMethod && !data.paymentSplits?.length) {
@@ -223,7 +243,9 @@ export const analyticSplitSchema = z.object({
       z.object({
         id: z.string().uuid(),
         label: z.string().min(1).max(40),
-        lineIds: z.array(z.string().uuid()),
+        // Non solo UUID: in split analitico ci sono righe coperto ("__cover_charge__#1") e singole
+        // unità ("<uuid>#u1"). La route verifica comunque che ogni id esista nel conto.
+        lineIds: z.array(z.string().min(1).max(100)),
       }),
     )
     .min(2)
@@ -243,7 +265,7 @@ export const closureCompleteSchema = z.object({
 
 export const applyPosDiscountSchema = z.object({
   lineId: z.string().uuid(),
-  discountPercent: z.number().min(1).max(100),
+  discountPercent: z.number().min(0.01).max(100),
   managerPin: z.string().regex(/^[0-9]{4}$/).optional(),
 });
 
@@ -264,6 +286,7 @@ export const createCounterOrderSchema = z
     address: z.string().max(200).optional(),
     notes: z.string().max(500).optional(),
     broker: z.string().max(80).optional(),
+    platformOrderNumber: z.string().max(40).optional(),
     asap: z.boolean().default(true),
     scheduledAt: z.string().datetime().optional(),
   })

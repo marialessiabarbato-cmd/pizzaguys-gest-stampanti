@@ -6,6 +6,8 @@ export interface PrintResult {
   printerId: string;
   filePath?: string;
   error?: string;
+  /** Stato letto dalla stampante prima di stampare (solo stampanti di rete). */
+  condition?: import("./printer-status.js").PrinterCondition;
 }
 
 export interface ReceiptLineInput {
@@ -29,6 +31,22 @@ export interface ReceiptResult {
   success: boolean;
   receipt?: MockReceipt;
   error?: string;
+  /**
+   * Esito incerto (es. l'RT non ha risposto in tempo): lo scontrino potrebbe essere uscito.
+   * Non si deve riprovare né dare per fallito l'incasso prima di aver controllato sull'RT.
+   */
+  uncertain?: boolean;
+  /** Identificativo del documento inviato all'RT (id univoco del file), utile per controllarlo. */
+  pendingRef?: string;
+}
+
+export interface VoidReceiptResult {
+  success: boolean;
+  /** Numero/identificativo del documento di annullo emesso dall'RT. */
+  voidDocumentId?: string;
+  /** L'annullo automatico non è disponibile su questo dispositivo: va fatto a mano sull'RT. */
+  unsupported?: boolean;
+  error?: string;
 }
 
 export interface ZReportResult {
@@ -50,11 +68,19 @@ export interface HardwareBridge {
     label?: string,
     target?: PrintTarget,
   ): Promise<PrintResult>;
+  /** Stato della stampante (carta, coperchio, errore). Il mock risponde sempre OK. */
+  getPrinterStatus(target?: PrintTarget): Promise<import("./printer-status.js").PrinterStatus>;
   emitReceipt(order: FiscalOrderInput): Promise<ReceiptResult>;
+  /** Annulla un documento già emesso (id del documento come restituito da emitReceipt). */
+  voidReceipt(receiptId: string, reason?: string): Promise<VoidReceiptResult>;
   emitZReport(): Promise<ZReportResult>;
   openCashDrawer(): Promise<void>;
 }
 
 export interface HardwareBridgeConfig {
   printDir: string;
+  /** Legge lo stato (DLE EOT) prima di ogni stampa. Default: true. */
+  statusCheck?: boolean;
+  /** Attesa massima della risposta di stato. Default: 800 ms. */
+  statusTimeoutMs?: number;
 }

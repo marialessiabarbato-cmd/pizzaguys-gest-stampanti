@@ -1,12 +1,14 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createMockReceipt } from "@pizzaguys/fiscal";
+import { makeStatus, type PrinterStatus } from "./printer-status.js";
 import type {
   FiscalOrderInput,
   HardwareBridge,
   HardwareBridgeConfig,
   PrintResult,
   ReceiptResult,
+  VoidReceiptResult,
   ZReportResult,
 } from "./types.js";
 
@@ -36,6 +38,10 @@ export class MockHardwareBridge implements HardwareBridge {
     }
   }
 
+  async getPrinterStatus(): Promise<PrinterStatus> {
+    return makeStatus("OK", false);
+  }
+
   async emitReceipt(order: FiscalOrderInput): Promise<ReceiptResult> {
     const receipt = createMockReceipt({
       locationId: order.locationId,
@@ -47,6 +53,10 @@ export class MockHardwareBridge implements HardwareBridge {
       paymentSplits: order.paymentSplits,
     });
     return { success: true, receipt };
+  }
+
+  async voidReceipt(receiptId: string, _reason?: string): Promise<VoidReceiptResult> {
+    return { success: true, voidDocumentId: `ANNULLO-${receiptId.slice(-8).toUpperCase()}` };
   }
 
   async emitZReport(): Promise<ZReportResult> {

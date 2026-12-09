@@ -9,7 +9,15 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import { GuestsModal, type GuestsConfirmPayload } from "./components/GuestsModal";
 import { TableTransferModal } from "./components/TableTransferModal";
-import { edgeApi, setOperatorToken } from "./lib/api";
+import {
+  describeEdgeError,
+  EdgeRequestError,
+  getDeviceToken,
+  getStableDeviceId,
+  onDeviceUnpaired,
+  pairDevice,
+} from "@pizzaguys/ui";
+import { EDGE_API, edgeApi, setOperatorToken } from "./lib/api";
 import { clearDraft, loadDraft, saveDraft } from "./lib/offline";
 import type { LiveTable, Operator, Screen, WorkspaceTab } from "./lib/types";
 import { useEdgeWs } from "./lib/ws";
@@ -26,7 +34,7 @@ const deviceDraftStore = {
 };
 
 export default function App() {
-  const { connected, send, on } = useEdgeWs();
+  const { connected, send, on, reconnects } = useEdgeWs();
   const [online, setOnline] = useState(navigator.onLine);
   const [screen, setScreen] = useState<Screen>("pin");
   const pendingAfterLockRef = useRef<(() => void) | null>(null);
@@ -81,12 +89,18 @@ export default function App() {
 
   /** Preconto dal palmare: la cassa riceve la richiesta e lo stampa. */
   const requestPayment = () => {
-    if (!operator || !activeTable || isOffline) return;
-    send("REQUEST_PAYMENT", {
-      tableId: activeTable.id,
-      operatorId: operator.id,
-      operatorName: `${operator.firstName} ${operator.lastName}`,
-    });
+    if (!operator || !activeTable) return;
+    const sent =
+      !isOffline &&
+      send("REQUEST_PAYMENT", {
+        tableId: activeTable.id,
+        operatorId: operator.id,
+        operatorName: `${operator.firstName} ${operator.lastName}`,
+      });
+    if (!sent) {
+      setMessage("Richiesta non inviata: il palmare non è collegato alla cassa. Controlla il Wi-Fi e riprova.");
+      return;
+    }
     setMessage("Pagamento richiesto — cassa notificata");
     loadTables();
   };
@@ -278,6 +292,22 @@ export default function App() {
     };
   }, [on]);
 
+  // Dopo una riconnessione ricarica i tavoli: gli aggiornamenti persi mentre era scollegato
+  useEffect(() => {
+    if (reconnects > 0 && operator) loadTables();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reconnects]);
+
+  // Errori dell'Edge su un comando inviato: sempre visibili, mai persi
+  useEffect(
+    () =>
+      on("ERROR", (payload) => {
+        const m = (payload as { message?: string })?.message;
+        if (m) setMessage(m);
+      }),
+    [on],
+  );
+
   useEffect(() => {
     const unsub1 = on("TABLE_LOCKED_BROADCAST", () => loadTables());
     const unsub2 = on("TABLE_STATUS_UPDATE", () => loadTables());
@@ -347,6 +377,10 @@ export default function App() {
   const verifyPin = async (value: string) => {
     setPinError("");
     try {
+      // Primo accesso da questo telefono: il PIN abbina anche il dispositivo alla cassa
+      if (!getDeviceToken()) {
+        await pairDevice(EDGE_API, { pin: value, deviceId: getStableDeviceId("handheld"), deviceKind: "handheld" });
+      }
       const { token, ...op } = await edgeApi<Operator & { token?: string }>("/api/staff/verify-pin", {
         method: "POST",
         body: JSON.stringify({ pin: value, startShift: true }),
@@ -357,8 +391,8 @@ export default function App() {
       setScreen("map");
       loadTables();
       void loadMenu();
-    } catch {
-      setPinError("PIN errato");
+    } catch (e) {
+      setPinError(e instanceof EdgeRequestError && e.code === "PIN_WRONG" ? "PIN errato" : describeEdgeError(e));
       setPin("");
     }
   };
@@ -536,8 +570,8 @@ export default function App() {
 
   const reenterTable = async (table: LiveTable) => {
     const data = await loadDraftForTable(table.id);
-    const tab: WorkspaceTab =
-      data.cart.length > 0 ? "comanda" : data.submitted.length > 0 ? "comanda" : "menu";
+    // Bozza non spedita: si riparte dalla comanda; altrimenti dal menu per aggiungere (F10).
+    const tab: WorkspaceTab = data.cart.length > 0 ? "comanda" : "menu";
     await openWorkspace({ ...table, status: "LOCKED" }, tab);
   };
 
@@ -568,12 +602,12 @@ export default function App() {
     ) {
       if (!table.lockedBy && operator) {
         pendingAfterLockRef.current = () => {
-          void openWorkspace(table, "comanda");
+          void openWorkspace(table, "menu");
         };
         void requestLock(table);
         return;
       }
-      void openWorkspace(table, "comanda");
+      void openWorkspace(table, "menu");
       return;
     }
     if (table.isVirtual) {
@@ -593,8 +627,10 @@ export default function App() {
   };
 
   const releaseLockIfHeld = () => {
-    // Dopo Spedisci il tavolo è OCCUPIED ma resta assegnato a chi ha inviato: va rilasciato comunque.
-    if (operator && activeTable?.lockedBy === operator.id) {
+    // Sempre: la copia locale del tavolo può non sapere ancora del blocco appena ottenuto
+    // (tavolo occupato riaperto), e il tavolo restava bloccato in cassa. L'Edge rilascia
+    // solo se il blocco è di questo operatore.
+    if (operator && activeTable) {
       send("RELEASE_TABLE_LOCK", { tableId: activeTable.id, operatorId: operator.id });
     }
   };
@@ -608,6 +644,21 @@ export default function App() {
     comanda.setSelectedLineId(null);
     comanda.setSelectedSubmittedId(null);
   };
+
+  // Tasto/gesto "indietro" di Android: dentro un tavolo equivale a "← Tavoli" (rilascia il
+  // tavolo). Senza questo il browser lasciava la pagina e il tavolo restava bloccato in cassa.
+  const leaveTableRef = useRef(leaveTable);
+  leaveTableRef.current = leaveTable;
+  useEffect(() => {
+    if (screen === "pin" || screen === "map") return;
+    window.history.pushState({ pgScreen: screen }, "");
+    const onPop = () => {
+      if (screen === "table") leaveTableRef.current();
+      else setScreen("map");
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, [screen]);
 
   /** Fine turno: chiude la presenza dell'operatore e torna al PIN. */
   const endShiftAndLogout = async () => {
@@ -632,6 +683,20 @@ export default function App() {
     });
     loadTables();
   };
+
+  // Device scollegato dalla cassa (revoca) o non abbinato: si torna al PIN, che lo riabbina
+  useEffect(
+    () =>
+      onDeviceUnpaired(({ message }) => {
+        setOperatorToken(null);
+        setOperator(null);
+        setScreen("pin");
+        setActiveTable(null);
+        setPinError(message);
+      }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
 
   const logout = () => {
     void edgeApi("/api/staff/logout", { method: "POST" }).catch(() => {

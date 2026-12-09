@@ -33,6 +33,15 @@ import { sendClosureEmailIfEnabled } from "../lib/closure-email.js";
 const heartbeatSchema = z.object({
   apiToken: z.string().min(1),
   schemaVersion: z.number().int().min(0),
+  /** Piano rete R3: dove si trova la cassa nella rete del locale (Edge recenti). */
+  edge: z
+    .object({
+      addresses: z.array(z.string().max(64)).max(16),
+      mdnsName: z.string().max(120).nullable(),
+      hostname: z.string().max(120),
+      build: z.string().max(80).nullable(),
+    })
+    .optional(),
 });
 
 const LOCATION_STAFF_ROLES = ["USER_ADMIN", "CASHIER", "WAITER"] as const;
@@ -46,13 +55,17 @@ async function buildCatalogSnapshot(
   const cats = await app.db.query.categories.findMany({
     where: eq(categories.brandId, brandId),
   });
+  // Ordine di Cloud Admin (F19): palmare e cassa mostrano prodotti e varianti in quest'ordine
   const prods = await app.db.query.products.findMany({
     where: eq(products.brandId, brandId),
+    orderBy: (p, { asc }) => [asc(p.sortOrder)],
   });
   const groups = await app.db.query.variantGroups.findMany({
     where: eq(variantGroups.brandId, brandId),
   });
-  const vars = groups.length ? await app.db.query.variants.findMany() : [];
+  const vars = groups.length
+    ? await app.db.query.variants.findMany({ orderBy: (v, { asc }) => [asc(v.sortOrder)] })
+    : [];
   const prices = await app.db.query.productPrices.findMany({
     where: eq(productPrices.locationId, locationId),
   });
@@ -232,6 +245,9 @@ export async function syncRoutes(app: FastifyInstance) {
         lastHeartbeatAt: new Date(),
         healthStatus,
         schemaVersion: parsed.data.schemaVersion,
+        ...(parsed.data.edge
+          ? { edgeNetwork: { ...parsed.data.edge, reportedAt: new Date().toISOString() } }
+          : {}),
         updatedAt: new Date(),
       })
       .where(eq(locations.id, location.id));
@@ -247,21 +263,22 @@ export async function syncRoutes(app: FastifyInstance) {
   app.get<{ Querystring: { locationId: string; sinceVersion?: string; apiToken?: string } }>(
     "/api/v2/sync/delta",
     async (req, reply) => {
-      const { locationId, sinceVersion, apiToken } = req.query;
+      const { locationId, sinceVersion } = req.query;
       if (!locationId) {
         return reply.status(400).send({ error: "locationId obbligatorio" });
       }
+      // Token obbligatorio (il menu contiene anche gli operatori): header Bearer, o query per Edge vecchie
+      const auth = req.headers.authorization;
+      const apiToken = auth?.startsWith("Bearer ") ? auth.slice(7) : req.query.apiToken;
+      if (!apiToken) return reply.status(401).send({ error: "Token mancante" });
 
       const location = await app.db.query.locations.findFirst({
         where: eq(locations.id, locationId),
       });
       if (!location) return reply.status(404).send({ error: "Sede non trovata" });
 
-      if (apiToken) {
-        const hash = hashApiToken(apiToken);
-        if (location.apiTokenHash !== hash) {
-          return reply.status(401).send({ error: "Token non valido" });
-        }
+      if (location.apiTokenHash !== hashApiToken(apiToken)) {
+        return reply.status(401).send({ error: "Token non valido" });
       }
 
       const settings = await app.db.query.brandSettings.findFirst({

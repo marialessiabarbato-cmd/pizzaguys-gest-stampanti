@@ -9,7 +9,6 @@ import { executeTablePayment } from "./lib/payment.js";
 import {
   createPaymentRequest,
   getKdsSnapshot,
-  getAnalyticSplit,
   getPaymentRequest,
   getRomanSplit,
   getTableRuntime,
@@ -19,18 +18,45 @@ import {
   setBillRequested,
 } from "./lib/runtime.js";
 import { verifyManagerPin } from "./lib/staff-auth.js";
+import { checkDevice, touchDevice } from "./lib/device-auth.js";
 import { parseGuestCount, effectiveCapacityForTable } from "./lib/table-capacity.js";
 import { printTablePrebill } from "./lib/prebill-print.js";
 import { saveRuntimeStateSafe } from "./lib/runtime-persistence.js";
-import { addWsClient, broadcast, broadcastTableStatus, removeWsClient } from "./lib/ws-hub.js";
+import {
+  addWsClient,
+  broadcast,
+  broadcastTableStatus,
+  identifyWsClient,
+  removeWsClient,
+  touchWsClient,
+  type WsClient as HubClient,
+} from "./lib/ws-hub.js";
 
 type WsClient = { send: (data: string) => void; readyState: number };
 
 export function registerWebSocket(app: FastifyInstance, _clients: Set<WsClient>) {
-  app.get("/ws", { websocket: true }, (socket) => {
-    addWsClient(socket);
+  app.get("/ws", { websocket: true }, (socket, req) => {
+    const client = socket as unknown as HubClient;
+    // Fase 2: solo device abbinati (o il PC dell'Edge). Il browser non può mettere header
+    // sul WebSocket: il token arriva come parametro deviceToken.
+    const token = (req.query as { deviceToken?: string } | undefined)?.deviceToken;
+    const check = checkDevice(app.edgeDb, req.ip, token);
+    if (!check.ok) {
+      socket.send(
+        JSON.stringify({
+          type: "ERROR",
+          payload: { code: check.code, message: check.error },
+          timestamp: new Date().toISOString(),
+          messageId: randomUUID(),
+        }),
+      );
+      socket.close(4401, check.code);
+      return;
+    }
+    addWsClient(client, req.ip, check.device);
 
     socket.on("message", async (raw) => {
+      touchWsClient(client);
       try {
         const msg = JSON.parse(raw.toString()) as WsEnvelope;
         const state = app.edgeDb.select().from(edgeState).where(sql`id = 1`).get();
@@ -47,7 +73,12 @@ export function registerWebSocket(app: FastifyInstance, _clients: Set<WsClient>)
         };
 
         switch (msg.type) {
-          case "HANDSHAKE":
+          case "HANDSHAKE": {
+            const hs = (msg.payload ?? {}) as Record<string, string>;
+            identifyWsClient(client, hs);
+            if (check.device && typeof hs.clientVersion === "string") {
+              touchDevice(app.edgeDb, check.device.id, req.ip, hs.clientVersion);
+            }
             reply("HANDSHAKE_ACK", {
               edgeId: state?.edgeDeviceId ?? "unprovisioned",
               locationId: state?.locationId ?? "unprovisioned",
@@ -55,6 +86,7 @@ export function registerWebSocket(app: FastifyInstance, _clients: Set<WsClient>)
               serverTime: new Date().toISOString(),
             });
             break;
+          }
           case "PING":
             reply("PONG", { serverTime: new Date().toISOString() });
             break;
@@ -242,14 +274,13 @@ export function registerWebSocket(app: FastifyInstance, _clients: Set<WsClient>)
               .where(eq(tables.id, request.tableId))
               .get();
             const roman = getRomanSplit(request.tableId);
-            const analytic = getAnalyticSplit(request.tableId);
             const result = await executeTablePayment({
               edgeDb: app.edgeDb,
               tableId: request.tableId,
               locationId: state?.locationId ?? "unknown",
               paymentMethod: payload.paymentMethod,
               amountReceived: payload.amountReceived,
-              splitMode: analytic ? "ANALYTIC" : roman ? "ROMAN" : "FULL",
+              splitMode: roman ? "ROMAN" : "FULL",
               paymentRequestId: payload.requestId,
               operatorId: payload.operatorId,
               operatorName: payload.operatorName,
@@ -283,14 +314,13 @@ export function registerWebSocket(app: FastifyInstance, _clients: Set<WsClient>)
               .where(eq(tables.id, payload.tableId))
               .get();
             const roman = getRomanSplit(payload.tableId);
-            const analytic = getAnalyticSplit(payload.tableId);
             const result = await executeTablePayment({
               edgeDb: app.edgeDb,
               tableId: payload.tableId,
               locationId: state?.locationId ?? "unknown",
               paymentMethod: payload.paymentMethod,
               amountReceived: payload.amountReceived,
-              splitMode: analytic ? "ANALYTIC" : roman ? "ROMAN" : "FULL",
+              splitMode: roman ? "ROMAN" : "FULL",
               operatorId: payload.operatorId ?? "ws",
               operatorName: payload.operatorName ?? "Cassa",
               tableLabel: fiscalTable?.label ?? payload.tableId,
@@ -312,14 +342,31 @@ export function registerWebSocket(app: FastifyInstance, _clients: Set<WsClient>)
           default:
             break;
         }
-      } catch {
-        socket.send(JSON.stringify({ type: "ERROR", payload: { message: "Invalid message" } }));
+      } catch (err) {
+        // Prima ogni errore era "Invalid message": ora si distingue messaggio rotto da errore dell'Edge
+        const message =
+          err instanceof SyntaxError
+            ? "L'Edge ha ricevuto un messaggio non valido"
+            : `Errore dell'Edge: ${err instanceof Error ? err.message : "sconosciuto"}`;
+        app.log.error({ err }, "Errore gestione messaggio WebSocket");
+        try {
+          socket.send(
+            JSON.stringify({
+              type: "ERROR",
+              payload: { message },
+              timestamp: new Date().toISOString(),
+              messageId: randomUUID(),
+            }),
+          );
+        } catch {
+          /* socket chiuso */
+        }
       } finally {
         // T19: i messaggi dei palmari (lock, ordini, pagamenti) modificano lo stato operativo.
         saveRuntimeStateSafe(app);
       }
     });
 
-    socket.on("close", () => removeWsClient(socket));
+    socket.on("close", () => removeWsClient(client));
   });
 }

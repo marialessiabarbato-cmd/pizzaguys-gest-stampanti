@@ -62,6 +62,7 @@ export function voidAndRestoreFiscalDocument(
   db: EdgeDatabase,
   id: string,
   staffId: string,
+  reason = "Annulla e ripristina",
 ):
   | { ok: true; document: FiscalDocumentRow; tableId: string; tableLabel: string | null }
   | { ok: false; error: string; status?: number } {
@@ -85,7 +86,7 @@ export function voidAndRestoreFiscalDocument(
 
   const voided = voidFiscalDocument(db, id, {
     staffId,
-    reason: "Annulla e ripristina",
+    reason,
   });
   if (!voided) return { ok: false, error: "Annullamento non riuscito", status: 500 };
 

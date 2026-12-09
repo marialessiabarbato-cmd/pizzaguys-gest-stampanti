@@ -1,6 +1,15 @@
-import type { CashService, CashSessionStatusPayload, FiscalDocumentType, InvoiceCustomer, LocationDiscountPreset, LocationMealVoucherPreset, PaymentMethod, PrintFailedPayload, TableStatus } from "@pizzaguys/types";
+import type { CashService, CashSessionStatusPayload, FiscalDocumentType, InvoiceCustomer, LocationDiscountPreset, LocationMealVoucherPreset, PaymentMethod, PrintFailedPayload, PrinterHealth, PrinterStatusPayload, PrintNoticePayload, TableStatus } from "@pizzaguys/types";
 import { isCashOperatorRole, randomId } from "@pizzaguys/types";
-import { Button, useTheme } from "@pizzaguys/ui";
+import {
+  Button,
+  describeEdgeError,
+  EdgeRequestError,
+  getDeviceToken,
+  getStableDeviceId,
+  onDeviceUnpaired,
+  pairDevice,
+  useTheme,
+} from "@pizzaguys/ui";
 import { ComandaWorkspace, useComanda, type LiveTable as ComandaTable } from "@pizzaguys/comanda";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnalyticSplitPanel } from "../components/AnalyticSplitPanel";
@@ -8,10 +17,15 @@ import { OffCanvas, offCanvasFooterClass } from "../components/OffCanvas";
 import { CassaHeader } from "../components/CassaHeader";
 import { TableMapViewport } from "../components/TableMapViewport";
 import { ConfirmModal } from "../components/ConfirmModal";
+import { PendingReceiptModal, type PendingReceiptInfo } from "../components/PendingReceiptModal";
 import { CounterOrderModal, type CounterChannel } from "../components/CounterOrderModal";
 import { DiscountModal } from "../components/DiscountModal";
 import { DiscountPresetsBar } from "../components/DiscountPresetsBar";
-import { PaymentScreen } from "../components/PaymentScreen";
+import { DeliveryOrdersTable } from "../components/DeliveryOrdersTable";
+import { useCloudStatus } from "../lib/use-cloud-status";
+import { CloudReconnectModal } from "../components/CloudReconnectModal";
+import { TableDiscountModal, type TableDiscountRequest } from "../components/TableDiscountModal";
+import { PaymentScreen, type PaymentChoice } from "../components/PaymentScreen";
 import { EMPTY_INVOICE_CUSTOMER } from "../components/InvoiceCustomerForm";
 import { parsePaymentAmount } from "../components/PaymentPad";
 import { PinModal } from "../components/PinModal";
@@ -21,6 +35,8 @@ import { ClosureHistoryModal } from "../components/ClosureHistoryModal";
 import { GuestsModal, type GuestsConfirmPayload } from "../components/GuestsModal";
 import { InternalClosureWizard } from "../components/InternalClosureWizard";
 import { DocumentListModal } from "../components/DocumentListModal";
+import { PrintQueuePanel } from "../components/PrintQueuePanel";
+import { NetworkStatusPanel, useNetworkStatus } from "../components/NetworkStatusPanel";
 import { OpenTablesModal } from "../components/OpenTablesModal";
 import { ReservationsModal } from "../components/ReservationsModal";
 import { CashCloseWizard } from "../components/CashCloseWizard";
@@ -28,7 +44,7 @@ import { CashMovementModal } from "../components/CashMovementModal";
 import { CashOpenModal } from "../components/CashOpenModal";
 import { OperatorShiftsPanel } from "../components/OperatorShiftsPanel";
 import { TableTransferModal } from "../components/TableTransferModal";
-import { edgeApi, setOperatorToken } from "../lib/api";
+import { EDGE_API, edgeApi, setOperatorToken } from "../lib/api";
 import { dedupeRecentCustomers } from "../lib/counter-customers";
 import {
   TABLE_STATUS_COLORS,
@@ -156,6 +172,8 @@ interface TableBill {
   virtualType: string | null;
   romanSplit?: RomanSplitInfo;
   analyticSplit?: AnalyticSplitInfo;
+  discountAmount?: number;
+  coverWaived?: boolean;
   counterOrder?: {
     displayNumber: string;
     customerName?: string;
@@ -171,6 +189,13 @@ interface TableBill {
 interface CounterOrderRow {
   id: string;
   displayNumber: string;
+  /** "GLOVO n° 1234" (F15) */
+  label?: string;
+  broker?: string;
+  platformOrderNumber?: string;
+  openedElapsed?: string;
+  kitchenElapsed?: string;
+  kitchenMinutes?: number | null;
   channel: CounterChannel;
   customerName?: string;
   phone?: string;
@@ -208,7 +233,10 @@ export function CassaPage({
   onAdmin: () => void;
 }) {
   const { theme, setTheme } = useTheme();
-  const { connected, on, send } = useEdgeWs();
+  const { connected, on, send, reconnects, info: wsInfo } = useEdgeWs();
+  const { cloud, syncQueue, devicePairing, refresh: refreshCloud } = useCloudStatus(connected);
+  const network = useNetworkStatus(connected);
+  const [showCloudReconnect, setShowCloudReconnect] = useState(false);
   const [operator, setOperator] = useState<Operator | null>(null);
   const [pin, setPin] = useState("");
   const [pinError, setPinError] = useState("");
@@ -222,7 +250,7 @@ export function CassaPage({
   const [lockPending, setLockPending] = useState<string | null>(null);
   const [pendingUnlockTable, setPendingUnlockTable] = useState<LiveTable | null>(null);
   const [pinModalError, setPinModalError] = useState("");
-  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>("CASH");
+  const [paymentMethod, setPaymentMethod] = useState<PaymentChoice>("CASH");
   const [documentType, setDocumentType] = useState<FiscalDocumentType>("RECEIPT");
   const [invoiceCustomer, setInvoiceCustomer] = useState<InvoiceCustomer>(EMPTY_INVOICE_CUSTOMER);
   const [fullMealReceipt, setFullMealReceipt] = useState(false);
@@ -240,7 +268,16 @@ export function CassaPage({
   } | null>(null);
   const [pendingPayments, setPendingPayments] = useState<PaymentRequest[]>([]);
   /** Stampe non riuscite (da qualunque dispositivo), finché la cassa non le chiude. */
-  const [printAlerts, setPrintAlerts] = useState<{ id: string; at: string; messages: string[] }[]>([]);
+  const [printAlerts, setPrintAlerts] = useState<
+    { id: string; at: string; messages: string[]; level: "error" | "warning" | "info" }[]
+  >([]);
+  /** R3: stato delle stampanti (carta, coperchio, raggiungibilità) e coda di stampa */
+  const [printerHealth, setPrinterHealth] = useState<PrinterHealth[]>([]);
+  const [showPrintQueue, setShowPrintQueue] = useState(false);
+  const [showNetwork, setShowNetwork] = useState(false);
+  const printersDown = printerHealth.filter(
+    (p) => ["PAPER_OUT", "COVER_OPEN", "ERROR", "UNREACHABLE"].includes(p.condition) || p.pendingJobs > 0,
+  );
   /** Ripristino dello stato dopo un riavvio dell'Edge (T19). */
   const [runtimeRestore, setRuntimeRestore] = useState<RuntimeRestoreInfo | null>(null);
   const [dismissedRestoreAt, setDismissedRestoreAt] = useState<string | null>(() => {
@@ -262,6 +299,8 @@ export function CassaPage({
   const [remainderCashAmount, setRemainderCashAmount] = useState("");
   const [pendingPreset, setPendingPreset] = useState<LocationDiscountPreset | null>(null);
   const [presetPinError, setPresetPinError] = useState("");
+  const [showTableDiscount, setShowTableDiscount] = useState(false);
+  const [tableDiscountError, setTableDiscountError] = useState("");
   const [panelTab, setPanelTab] = useState<"conto" | "comanda">("conto");
   const [pendingUnlockAction, setPendingUnlockAction] = useState<"view" | "comanda" | null>(null);
   const [confirmLogout, setConfirmLogout] = useState(false);
@@ -270,6 +309,9 @@ export function CassaPage({
   const [confirmClosure, setConfirmClosure] = useState(false);
   const [confirmClosePanel, setConfirmClosePanel] = useState(false);
   const [confirmCancelSplit, setConfirmCancelSplit] = useState(false);
+  /** Chiudi tavolo senza incasso (F4): conferma → PIN responsabile */
+  const [closeTableStep, setCloseTableStep] = useState<"confirm" | "pin" | null>(null);
+  const [closeTableError, setCloseTableError] = useState("");
   const [showProfileModal, setShowProfileModal] = useState(false);
   const [profilePin, setProfilePin] = useState("");
   const [profilePinConfirm, setProfilePinConfirm] = useState("");
@@ -306,6 +348,10 @@ export function CassaPage({
   const [guestsModalError, setGuestsModalError] = useState("");
   const [venueCapacityWarning, setVenueCapacityWarning] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const payInFlightRef = useRef(false);
+  const resumePendingRef = useRef<string | undefined>(undefined);
+  const [pendingVerify, setPendingVerify] = useState<PendingReceiptInfo | null>(null);
+  const [pendingVerifyError, setPendingVerifyError] = useState("");
   const tablesRef = useRef(tables);
   const pendingUnlockTableRef = useRef(pendingUnlockTable);
   const pendingUnlockActionRef = useRef(pendingUnlockAction);
@@ -447,6 +493,14 @@ export function CassaPage({
     return () => clearInterval(interval);
   }, [cashClosed, shiftReminderSchedule]);
 
+  /** Stato iniziale delle stampanti; poi arrivano gli aggiornamenti PRINTER_STATUS. */
+  useEffect(() => {
+    if (!operator) return;
+    void edgeApi<{ printers: PrinterHealth[] }>("/api/printers/status")
+      .then((r) => setPrinterHealth(r.printers))
+      .catch(() => undefined);
+  }, [operator]);
+
   useEffect(() => {
     if (!operator) return;
     loadTables();
@@ -491,6 +545,24 @@ export function CassaPage({
     if (!operator) return;
     loadCounterOrders();
   }, [channelFilter, operator, loadCounterOrders]);
+
+  // Errori dell'Edge su un comando inviato: sempre visibili, mai persi
+  useEffect(
+    () =>
+      on("ERROR", (payload) => {
+        const m = (payload as { message?: string })?.message;
+        if (m) setMessage(m);
+      }),
+    [on],
+  );
+
+  // Dopo una riconnessione ricarica tavoli e asporto/delivery persi mentre era scollegata
+  useEffect(() => {
+    if (reconnects === 0 || !operator) return;
+    loadTables();
+    loadCounterOrders();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reconnects]);
 
   useEffect(() => {
     if (!operator) return;
@@ -539,8 +611,24 @@ export function CassaPage({
           id: randomId(),
           at: new Date().toLocaleTimeString("it-IT", { hour: "2-digit", minute: "2-digit" }),
           messages: p.messages,
+          level: "error",
         },
       ]);
+    });
+    const offPrintNotice = on("PRINT_NOTICE", (payload) => {
+      const p = payload as PrintNoticePayload;
+      setPrintAlerts((prev) => [
+        ...prev,
+        {
+          id: randomId(),
+          at: new Date().toLocaleTimeString("it-IT", { hour: "2-digit", minute: "2-digit" }),
+          messages: [p.message],
+          level: p.level,
+        },
+      ]);
+    });
+    const offPrinterStatus = on("PRINTER_STATUS", (payload) => {
+      setPrinterHealth((payload as PrinterStatusPayload).printers);
     });
     const offComplete = on("PAYMENT_COMPLETE", () => {
       loadPendingPayments();
@@ -583,6 +671,8 @@ export function CassaPage({
       offStatus();
       offPending();
       offPrintFailed();
+      offPrintNotice();
+      offPrinterStatus();
       offCashStatus();
       offComplete();
       offGranted();
@@ -604,6 +694,10 @@ export function CassaPage({
   const verifyPin = async (value: string) => {
     setPinError("");
     try {
+      // Tablet di supporto al primo accesso: il PIN abbina anche il dispositivo (il PC cassa è già fidato)
+      if (!getDeviceToken()) {
+        await pairDevice(EDGE_API, { pin: value, deviceId: getStableDeviceId("cassa"), deviceKind: "cassa" });
+      }
       const op = await edgeApi<Operator>("/api/staff/verify-pin", {
         method: "POST",
         body: JSON.stringify({ pin: value, startShift: true }),
@@ -611,12 +705,22 @@ export function CassaPage({
       setOperatorToken(op.token ?? null);
       setOperator(op);
       setPin("");
-    } catch {
-      setPinError("PIN errato");
+    } catch (e) {
+      setPinError(e instanceof EdgeRequestError && e.code === "PIN_WRONG" ? "PIN errato" : describeEdgeError(e));
       setPin("");
     }
   };
 
+  // Tablet scollegato dalla cassa (revoca): si torna al PIN, che lo riabbina
+  useEffect(
+    () =>
+      onDeviceUnpaired(({ message }) => {
+        setOperatorToken(null);
+        setOperator(null);
+        setPinError(message);
+      }),
+    [],
+  );
   const acquireTableLock = async (
     table: LiveTable,
     overridePin?: string,
@@ -867,7 +971,7 @@ export function CassaPage({
   const selectCounterOrder = (order: CounterOrderRow) => {
     const table: LiveTable = {
       id: order.id,
-      label: order.displayNumber,
+      label: order.label ?? order.displayNumber,
       x: 0,
       y: 0,
       width: 0,
@@ -890,6 +994,60 @@ export function CassaPage({
     setBill(null);
     setPaymentResult(null);
     setShowCounterModal(true);
+  };
+
+  /** Copia di tutta la comanda per la cassa, sulla stampante Bar (F14) */
+  const handleReprintComanda = async () => {
+    if (!selectedTable || !operator) return;
+    setLoading(true);
+    try {
+      const result = await edgeApi<{ ok: boolean; printWarnings: string[] }>(
+        `/api/tables/${selectedTable.id}/reprint-comanda`,
+        {
+          method: "POST",
+          body: JSON.stringify({ operatorName: `${operator.firstName} ${operator.lastName}` }),
+        },
+      );
+      setMessage(
+        result.ok
+          ? `Copia comanda di ${selectedTable.label} stampata sulla stampante Bar`
+          : `Copia comanda non stampata: ${result.printWarnings.join(" · ")}`,
+      );
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : "Ristampa comanda non riuscita");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleCloseTableWithoutPayment = async (managerPin: string) => {
+    if (!selectedTable || !operator) return;
+    setCloseTableError("");
+    try {
+      const result = await edgeApi<{ voided: Array<{ itemName: string; quantity: number }>; printWarnings: string[] }>(
+        `/api/tables/${selectedTable.id}/close-without-payment`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            operatorId: operator.id,
+            operatorName: `${operator.firstName} ${operator.lastName}`,
+            managerPin,
+          }),
+        },
+      );
+      setCloseTableStep(null);
+      const pieces = result.voided.reduce((n, v) => n + v.quantity, 0);
+      setMessage(
+        `Tavolo ${selectedTable.label} chiuso senza incasso` +
+          (pieces > 0 ? ` — ${pieces} ${pieces === 1 ? "piatto stornato" : "piatti stornati"}, annullo inviato ai reparti` : "") +
+          (result.printWarnings.length > 0 ? `. ATTENZIONE: ${result.printWarnings.join(" · ")}` : ""),
+      );
+      setSelectedTable(null);
+      setBill(null);
+      loadTables();
+    } catch (err) {
+      setCloseTableError(err instanceof Error ? err.message : "Chiusura non riuscita");
+    }
   };
 
   const handleChannelFilter = (id: ChannelFilter) => {
@@ -926,6 +1084,7 @@ export function CassaPage({
         order: {
           id: string;
           displayNumber: string;
+          label?: string;
           virtualType: string;
         };
       }>("/api/pos/counter-orders", {
@@ -938,7 +1097,7 @@ export function CassaPage({
       });
       const table: LiveTable = {
         id: result.order.id,
-        label: result.order.displayNumber,
+        label: result.order.label ?? result.order.displayNumber,
         x: 0,
         y: 0,
         width: 0,
@@ -965,7 +1124,7 @@ export function CassaPage({
       } finally {
         setLockPending(null);
       }
-      setMessage(`Ordine ${result.order.displayNumber} aperto`);
+      setMessage(`Ordine ${result.order.label ?? result.order.displayNumber} aperto`);
     } catch (err) {
       setMessage(err instanceof Error ? err.message : "Errore apertura ordine");
     } finally {
@@ -1034,6 +1193,27 @@ export function CassaPage({
     }
   };
 
+  /** "N conti analitici + il resto alla romana": le quote dividono quello che resta da pagare. */
+  const handleStartRomanRest = async (shares: number) => {
+    if (!selectedTable || !bill) return;
+    setLoading(true);
+    setMessage("");
+    try {
+      const result = await edgeApi<{ bill: TableBill }>(
+        `/api/pos/tables/${selectedTable.id}/split/roman`,
+        { method: "POST", body: JSON.stringify({ shares }) },
+      );
+      setBill(result.bill);
+      setPayPrepareOpen(false);
+      loadTables();
+      setMessage(`Resto diviso alla romana in ${shares} quote`);
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : "Errore split");
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const handleDiscountApply = async (percent: number, managerPin?: string) => {
     if (!selectedTable || !discountLine) return;
     setDiscountError("");
@@ -1052,7 +1232,7 @@ export function CassaPage({
       );
       setBill(result.bill);
       setDiscountLine(null);
-      setMessage(`Sconto ${percent}% applicato`);
+      setMessage(`Sconto ${String(percent).replace(".", ",")}% applicato`);
     } catch (err) {
       setDiscountError(err instanceof Error ? err.message : "Sconto rifiutato");
     } finally {
@@ -1121,7 +1301,49 @@ export function CassaPage({
     }
   };
 
-  const hasBillDiscounts = Boolean(bill?.lines.some((l) => l.discountPercent && l.discountPercent > 0));
+  const hasBillDiscounts = Boolean(
+    bill?.lines.some((l) => l.discountPercent && l.discountPercent > 0) ||
+      (bill?.discountAmount ?? 0) > 0 ||
+      bill?.coverWaived,
+  );
+
+  const handleTableDiscount = async (req: TableDiscountRequest) => {
+    if (!selectedTable) return;
+    setTableDiscountError("");
+    setLoading(true);
+    try {
+      let result: { bill: TableBill };
+      if (req.kind === "percent") {
+        result = await edgeApi<{ bill: TableBill }>(`/api/pos/tables/${selectedTable.id}/discount-preset`, {
+          method: "POST",
+          body: JSON.stringify({
+            percent: req.percent,
+            presetLabel: `Sconto ${String(req.percent).replace(".", ",")}%`,
+            ...(req.managerPin ? { managerPin: req.managerPin } : {}),
+          }),
+        });
+        setMessage(`Sconto ${String(req.percent).replace(".", ",")}% applicato a tutte le righe`);
+      } else if (req.kind === "amount") {
+        result = await edgeApi<{ bill: TableBill }>(`/api/pos/tables/${selectedTable.id}/discount-amount`, {
+          method: "POST",
+          body: JSON.stringify({ amount: req.amount, managerPin: req.managerPin }),
+        });
+        setMessage(`Sconto € ${req.amount.toFixed(2).replace(".", ",")} applicato al conto`);
+      } else {
+        result = await edgeApi<{ bill: TableBill }>(`/api/pos/tables/${selectedTable.id}/cover-waive`, {
+          method: "POST",
+          body: JSON.stringify({ waived: req.waived, managerPin: req.managerPin }),
+        });
+        setMessage(req.waived ? "Coperti tolti dal conto" : "Coperti rimessi nel conto");
+      }
+      setBill(result.bill);
+      setShowTableDiscount(false);
+    } catch (err) {
+      setTableDiscountError(err instanceof Error ? err.message : "Sconto non applicato");
+    } finally {
+      setLoading(false);
+    }
+  };
 
   const analyticCheck = bill?.analyticSplit?.checks.find((c) => c.id === analyticCheckId);
   const payAmount =
@@ -1130,9 +1352,11 @@ export function CassaPage({
   const isAnalyticPay = Boolean(analyticCheckId && analyticCheck && !analyticCheck.paid);
   const hasAnalyticSplit = Boolean(bill?.analyticSplit);
   const hasActiveSplitUi = Boolean(bill?.romanSplit || hasAnalyticSplit);
+  // Con il resto alla romana in corso si può annullare solo quello, finché non è stata incassata una quota.
   const splitAlreadyPaid = Boolean(
-    (bill?.romanSplit && bill.romanSplit.paidShares > 0) ||
-      bill?.analyticSplit?.checks.some((c) => c.paid),
+    bill?.romanSplit
+      ? bill.romanSplit.paidShares > 0
+      : bill?.analyticSplit?.checks.some((c) => c.paid),
   );
 
   const openPayment = (requestId?: string, checkId?: string) => {
@@ -1155,7 +1379,7 @@ export function CassaPage({
     setWorkspace("payment");
   };
 
-  const handlePaymentMethod = (method: PaymentMethod) => {
+  const handlePaymentMethod = (method: PaymentChoice) => {
     setPaymentMethod(method);
     if (method === "MEAL_VOUCHER") {
       setDocumentType("RECEIPT");
@@ -1166,6 +1390,8 @@ export function CassaPage({
 
   const handlePay = async () => {
     if (!selectedTable || !bill || !operator) return;
+    // Doppio tocco: lo stato "loading" arriva dopo, il ref subito.
+    if (payInFlightRef.current) return;
     const amount = payAmount;
 
     let paymentBody: Record<string, unknown> = {
@@ -1177,9 +1403,13 @@ export function CassaPage({
       documentType,
       invoiceCustomer: documentType === "INVOICE" ? invoiceCustomer : undefined,
       fullMealReceipt: documentType === "INVOICE" && fullMealReceipt,
+      resumePendingId: resumePendingRef.current,
     };
 
-    if (paymentMethod === "MEAL_VOUCHER") {
+    if (amount <= 0) {
+      // Conto azzerato (sconto 100%): nessun incasso, documento di omaggio.
+      paymentBody.paymentMethod = "OTHER";
+    } else if (paymentMethod === "MEAL_VOUCHER") {
       const voucher = parsePaymentAmount(mealVoucherAmount);
       if (voucher <= 0 || voucher > amount + 0.001) {
         setPaymentError("Importo buono non valido");
@@ -1207,6 +1437,18 @@ export function CassaPage({
         paymentBody.paymentMethod = "MEAL_VOUCHER";
         paymentBody.paymentSplits = [{ paymentMethod: "MEAL_VOUCHER", amount: voucher }];
       }
+    } else if (paymentMethod === "CASH_POS") {
+      // Importo diviso liberamente: es. 300 € = 100 contanti + 200 POS
+      const cash = Math.round(parsePaymentAmount(cashAmount) * 100) / 100;
+      const pos = Math.round((amount - cash) * 100) / 100;
+      if (cash <= 0 || pos <= 0.009) {
+        setPaymentError("Indica la parte in contanti (minore del totale): il resto va su POS");
+        return;
+      }
+      paymentBody.paymentSplits = [
+        { paymentMethod: "CASH", amount: cash, amountReceived: cash },
+        { paymentMethod: "POS", amount: pos },
+      ];
     } else if (paymentMethod === "CASH") {
       const received = parsePaymentAmount(cashAmount);
       if (received < amount) {
@@ -1219,6 +1461,7 @@ export function CassaPage({
       paymentBody.paymentMethod = paymentMethod;
     }
 
+    payInFlightRef.current = true;
     setLoading(true);
     setMessage("");
     setPaymentError("");
@@ -1283,9 +1526,53 @@ export function CassaPage({
       }
       loadTables();
     } catch (err) {
+      const code = (err as { code?: string } | null)?.code;
+      if (code === "RECEIPT_PENDING_VERIFICATION" && selectedTable) {
+        // L'RT non ha risposto: serve il controllo di un responsabile prima di incassare ancora.
+        try {
+          const list = await edgeApi<{ pending: PendingReceiptInfo[] }>("/api/pos/pending-receipts");
+          const mine = list.pending.find((p) => p.tableId === selectedTable.id);
+          if (mine) {
+            setPendingVerifyError("");
+            setPendingVerify(mine);
+          }
+        } catch {
+          /* se non si legge l'elenco resta il messaggio d'errore */
+        }
+      }
       setPaymentError(err instanceof Error ? err.message : "Errore pagamento");
     } finally {
+      resumePendingRef.current = undefined;
+      payInFlightRef.current = false;
       setLoading(false);
+    }
+  };
+
+  const resolvePendingReceipt = async (
+    outcome: "ISSUED" | "NOT_ISSUED",
+    pin: string,
+    rtDocumentNumber: string,
+  ) => {
+    if (!pendingVerify) return;
+    setPendingVerifyError("");
+    try {
+      await edgeApi(`/api/pos/tables/${pendingVerify.tableId}/pending-receipt/resolve`, {
+        method: "POST",
+        body: JSON.stringify({ pin, outcome, rtDocumentNumber: rtDocumentNumber || undefined }),
+      });
+    } catch (err) {
+      setPendingVerifyError(err instanceof Error ? err.message : "Errore verifica");
+      return;
+    }
+    const id = pendingVerify.id;
+    setPendingVerify(null);
+    setPaymentError("");
+    if (outcome === "ISSUED") {
+      // Lo scontrino è già uscito: si registra l'incasso senza riemetterlo.
+      resumePendingRef.current = id;
+      await handlePay();
+    } else {
+      setMessage("Sbloccato: puoi riprovare l'incasso");
     }
   };
 
@@ -1411,6 +1698,16 @@ export function CassaPage({
         operatorName={`${operator.firstName} ${operator.lastName}`}
         locationName={locationName}
         connected={connected}
+        connectionDetail={
+          wsInfo.state === "connecting"
+            ? "ricollego…"
+            : wsInfo.nextRetryInSec != null
+              ? `riprovo tra ${wsInfo.nextRetryInSec} s`
+              : undefined
+        }
+        cloud={cloud}
+        syncQueue={syncQueue}
+        onReconnectCloud={operator.role === "USER_ADMIN" ? () => setShowCloudReconnect(true) : undefined}
         cashSession={cashStatus ? cashStatus.session : undefined}
         canOperateCash={canOperateCash}
         openTableCount={openTableCount}
@@ -1419,6 +1716,9 @@ export function CassaPage({
         onOpenTables={() => setWorkspace("openTables")}
         onReservations={() => setWorkspace("reservations")}
         onDocumentList={() => setShowDocumentList(true)}
+        onPrintQueue={() => setShowPrintQueue(true)}
+        networkLevel={connected ? (network?.overall ?? null) : "error"}
+        onNetworkStatus={() => setShowNetwork(true)}
         onClosureHistory={() => setShowClosureHistory(true)}
         onClosureDay={() => setConfirmClosure(true)}
         onInternalClosure={() => setShowInternalClosureWizard(true)}
@@ -1430,6 +1730,16 @@ export function CassaPage({
         onProfile={() => setShowProfileModal(true)}
         onLogout={() => setConfirmLogout(true)}
       />
+      {showCloudReconnect && (
+        <CloudReconnectModal
+          onClose={() => setShowCloudReconnect(false)}
+          onDone={(name) => {
+            setShowCloudReconnect(false);
+            setMessage(`Cassa ricollegata al Cloud${name ? ` (${name})` : ""}: il menu si aggiorna entro un minuto.`);
+            refreshCloud();
+          }}
+        />
+      )}
 
       <div className="flex min-h-0 flex-col overflow-hidden">
       {venueCapacityWarning && (
@@ -1499,21 +1809,70 @@ export function CassaPage({
           </Button>
         </div>
       )}
+      {devicePairing === "off" && (
+        <div className="shrink-0 border-b border-[hsl(var(--pg-danger))]/40 bg-[hsl(var(--pg-danger))]/10 px-4 py-2 text-sm">
+          <strong>🔓 Abbinamento dispositivi disattivato</strong> — qualsiasi telefono sul Wi-Fi del locale può
+          aprire tavoli e mandare comande senza PIN. È solo per le emergenze: togli{" "}
+          <code className="rounded bg-[hsl(var(--pg-muted))] px-1">DEVICE_PAIRING=off</code> dalla configurazione
+          (edge.env) e riavvia l&apos;app appena possibile.
+        </div>
+      )}
+      {printersDown.length > 0 && (
+        <div className="shrink-0 border-b border-[hsl(var(--pg-danger))]/40 bg-[hsl(var(--pg-danger))]/10 px-4 py-2">
+          <div className="flex items-center justify-between gap-2 text-sm">
+            <span>
+              <strong>🖨 Stampanti</strong> —{" "}
+              {printersDown
+                .map((p) => `${p.name}: ${p.message}${p.pendingJobs > 0 ? ` (${p.pendingJobs} in attesa)` : ""}`)
+                .join(" · ")}
+            </span>
+            <Button variant="outline" className="h-9 shrink-0" onClick={() => setShowPrintQueue(true)}>
+              Coda di stampa
+            </Button>
+          </div>
+        </div>
+      )}
       {printAlerts.length > 0 && (
-        <div className="shrink-0 space-y-1 border-b border-[hsl(var(--pg-danger))]/40 bg-[hsl(var(--pg-danger))]/10 px-4 py-2">
+        <div className="shrink-0 space-y-1 border-b border-[hsl(var(--pg-border))] px-4 py-2">
           {printAlerts.map((a) => (
-            <div key={a.id} className="flex items-start justify-between gap-2 text-sm">
+            <div
+              key={a.id}
+              className={`flex items-start justify-between gap-2 rounded-md px-2 py-1 text-sm ${
+                a.level === "error"
+                  ? "bg-[hsl(var(--pg-danger))]/10"
+                  : a.level === "warning"
+                    ? "bg-yellow-500/15"
+                    : "bg-[hsl(var(--pg-muted))]"
+              }`}
+            >
               <span>
-                <strong>⚠ Stampa non riuscita ({a.at})</strong> — {a.messages.join(" · ")}. Avvisa la
-                cucina e controlla la stampante.
+                {a.level === "error" ? (
+                  <>
+                    <strong>⚠ Stampa non riuscita ({a.at})</strong> — {a.messages.join(" · ")}. Avvisa la
+                    cucina e controlla la stampante.
+                  </>
+                ) : (
+                  <>
+                    <strong>{a.level === "warning" ? "🖨 Stampa dirottata" : "🖨 Stampa recuperata"} ({a.at})</strong>{" "}
+                    — {a.messages.join(" · ")}
+                    {a.level === "warning" ? ". Porta il ticket al reparto." : "."}
+                  </>
+                )}
               </span>
-              <Button
-                variant="outline"
-                className="h-9 shrink-0"
-                onClick={() => setPrintAlerts((prev) => prev.filter((x) => x.id !== a.id))}
-              >
-                Chiudi
-              </Button>
+              <div className="flex shrink-0 gap-2">
+                {a.level === "error" && (
+                  <Button variant="outline" className="h-9" onClick={() => setShowPrintQueue(true)}>
+                    Coda
+                  </Button>
+                )}
+                <Button
+                  variant="outline"
+                  className="h-9"
+                  onClick={() => setPrintAlerts((prev) => prev.filter((x) => x.id !== a.id))}
+                >
+                  Chiudi
+                </Button>
+              </div>
             </div>
           ))}
         </div>
@@ -1594,7 +1953,7 @@ export function CassaPage({
                         lineTotal: line.lineTotal,
                       }))
                   : bill.lines
-                      .filter((line) => line.id !== "__cover_charge__" || line.lineTotal > 0)
+                      .filter((line) => !line.id.startsWith("__cover_charge__") || line.lineTotal > 0)
                       .map((line) => ({
                         name: line.name,
                         quantity: line.quantity,
@@ -1847,6 +2206,13 @@ export function CassaPage({
                   )}
                 </div>
               ) : (
+                channelFilter === "DELIVERY" ? (
+                  <DeliveryOrdersTable
+                    orders={counterOrders}
+                    selectedId={selectedTable?.id}
+                    onSelect={selectCounterOrder}
+                  />
+                ) : (
                 <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
                   {counterOrders.map((order) => (
                     <button
@@ -1860,7 +2226,7 @@ export function CassaPage({
                       }`}
                     >
                       <div className="mb-2 flex items-start justify-between gap-2">
-                        <p className="text-lg font-bold">{order.displayNumber}</p>
+                        <p className="text-lg font-bold">{order.label ?? order.displayNumber}</p>
                         <p className="font-semibold tabular-nums">€ {order.total.toFixed(2)}</p>
                       </div>
                       <p className="truncate text-sm text-[hsl(var(--pg-muted-foreground))]">
@@ -1873,6 +2239,7 @@ export function CassaPage({
                     </button>
                   ))}
                 </div>
+                )
               )}
             </div>
             )}
@@ -2044,11 +2411,13 @@ export function CassaPage({
                       </Button>
                     )}
                   </div>
-                ) : hasAnalyticSplit ? (
+                ) : hasAnalyticSplit && !bill.romanSplit ? (
                   <AnalyticSplitPanel
                     bill={bill}
                     onUpdated={() => selectedTable && void loadBill(selectedTable.id)}
                     onPayCheck={(checkId) => openPayment(undefined, checkId)}
+                    onPayRest={() => setPayPrepareOpen(true)}
+                    onRomanRest={(shares) => void handleStartRomanRest(shares)}
                   />
                 ) : (
                   <ul className="space-y-2">
@@ -2106,7 +2475,7 @@ export function CassaPage({
                   >
                     Preconto
                   </Button>
-                  {!hasAnalyticSplit ? (
+                  {!hasAnalyticSplit || bill.romanSplit ? (
                     <Button
                       className="min-h-14 text-lg"
                       disabled={loading || bill.lines.length === 0 || cashClosed}
@@ -2159,6 +2528,17 @@ export function CassaPage({
                         onApply={(preset) => handlePresetClick(preset)}
                         onClear={() => void clearDiscountPresets()}
                       />
+                      <Button
+                        variant="outline"
+                        className="min-h-11 w-full"
+                        disabled={loading || isCounterOrderSelected || bill.lines.length === 0}
+                        onClick={() => {
+                          setTableDiscountError("");
+                          setShowTableDiscount(true);
+                        }}
+                      >
+                        Sconto libero (%, € o coperti)
+                      </Button>
                       {discountPresets.length === 0 && !hasBillDiscounts && (
                         <p className="text-sm text-[hsl(var(--pg-muted-foreground))]">
                           Nessuno sconto preset. Usa «Sconto» sulle singole righe.
@@ -2208,6 +2588,7 @@ export function CassaPage({
                           setPayPrepareOpen(false);
                           openPayment(undefined, checkId);
                         }}
+                        onRomanRest={(shares) => void handleStartRomanRest(shares)}
                       />
                     </section>
                   </div>
@@ -2270,6 +2651,29 @@ export function CassaPage({
                       }}
                     >
                       Sposta / unisci tavoli
+                    </Button>
+                    <Button
+                      className="min-h-12 w-full text-base"
+                      variant="outline"
+                      disabled={loading || bill.lines.length === 0}
+                      onClick={() => {
+                        setContoMoreOpen(false);
+                        void handleReprintComanda();
+                      }}
+                    >
+                      Ristampa comanda (copia cassa)
+                    </Button>
+                    <Button
+                      className="min-h-12 w-full text-base"
+                      variant="danger"
+                      disabled={loading || isCounterOrderSelected || selectedTable.status === "FREE"}
+                      onClick={() => {
+                        setContoMoreOpen(false);
+                        setCloseTableError("");
+                        setCloseTableStep("confirm");
+                      }}
+                    >
+                      Chiudi tavolo senza incasso
                     </Button>
                     <Button
                       variant="ghost"
@@ -2351,6 +2755,25 @@ export function CassaPage({
         />
       )}
 
+      {showTableDiscount && bill && (
+        <TableDiscountModal
+          total={bill.total}
+          maxPercent={maxDiscount}
+          pinThreshold={pinDiscountThreshold}
+          coverWaived={Boolean(bill.coverWaived)}
+          coverTotal={bill.lines
+            .filter((l) => l.id.startsWith("__cover_charge__"))
+            .reduce((sum, l) => sum + l.lineTotal, 0)}
+          currentAmount={bill.discountAmount}
+          error={tableDiscountError}
+          onApply={(req) => void handleTableDiscount(req)}
+          onCancel={() => {
+            setShowTableDiscount(false);
+            setTableDiscountError("");
+          }}
+        />
+      )}
+
       {pendingPreset && (
         <PinModal
           title={`PIN manager — ${pendingPreset.label} (${pendingPreset.percent}%)`}
@@ -2360,6 +2783,16 @@ export function CassaPage({
             setPresetPinError("");
           }}
           error={presetPinError}
+        />
+      )}
+
+      {pendingVerify && (
+        <PendingReceiptModal
+          pending={pendingVerify}
+          busy={loading}
+          error={pendingVerifyError}
+          onResolve={(outcome, pin, rtNumber) => void resolvePendingReceipt(outcome, pin, rtNumber)}
+          onClose={() => setPendingVerify(null)}
         />
       )}
 
@@ -2433,6 +2866,33 @@ export function CassaPage({
             setShowClosureWizard(true);
           }}
           onCancel={() => setConfirmClosure(false)}
+        />
+      )}
+
+      {closeTableStep === "confirm" && selectedTable && (
+        <ConfirmModal
+          title={`Chiudere ${selectedTable.label} senza incasso?`}
+          message={
+            bill && bill.lines.some((l) => !l.id.startsWith("__cover_charge__"))
+              ? "I piatti già inviati verranno stornati e il ticket di annullo uscirà nei reparti. Coperti e conto vengono azzerati e il tavolo torna libero. Serve il PIN del responsabile."
+              : "Il tavolo torna libero e i coperti vengono azzerati. Serve il PIN del responsabile."
+          }
+          confirmLabel="Continua"
+          variant="danger"
+          onConfirm={() => setCloseTableStep("pin")}
+          onCancel={() => setCloseTableStep(null)}
+        />
+      )}
+
+      {closeTableStep === "pin" && selectedTable && (
+        <PinModal
+          title={`PIN responsabile — chiudi ${selectedTable.label}`}
+          onComplete={(pin) => void handleCloseTableWithoutPayment(pin)}
+          onCancel={() => {
+            setCloseTableStep(null);
+            setCloseTableError("");
+          }}
+          error={closeTableError}
         />
       )}
 
@@ -2635,6 +3095,18 @@ export function CassaPage({
       {showDocumentList && operator && (
         <DocumentListModal operatorId={operator.id} onClose={() => setShowDocumentList(false)} />
       )}
+      {showPrintQueue && (
+        <PrintQueuePanel onClose={() => setShowPrintQueue(false)} />
+      )}
+      {showNetwork && (
+        <NetworkStatusPanel
+          onClose={() => setShowNetwork(false)}
+          onOpenPrintQueue={() => {
+            setShowNetwork(false);
+            setShowPrintQueue(true);
+          }}
+        />
+      )}
 
       
 
@@ -2678,7 +3150,7 @@ export function CassaPage({
         <TableTransferModal
           sourceTable={selectedTable}
           operator={operator}
-          billLines={bill.lines.filter((l) => l.id !== "__cover_charge__")}
+          billLines={bill.lines.filter((l) => !l.id.startsWith("__cover_charge__"))}
           tables={tables}
           rooms={rooms}
           connected={connected}

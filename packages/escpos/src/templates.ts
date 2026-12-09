@@ -5,9 +5,11 @@ import {
   CMD_DOUBLE_HEIGHT,
   CMD_DOUBLE_SIZE,
   CMD_INIT,
+  CMD_LINE_GAP,
   CMD_NORMAL_SIZE,
   CMD_REVERSE_OFF,
   CMD_REVERSE_ON,
+  CMD_TRIPLE_SIZE,
   LINE_WIDTH,
   concatBuffers,
   separatorLine,
@@ -34,12 +36,60 @@ export function courseLabel(course: number): string {
   return `SEGUE >${course - 1}`;
 }
 
-function lineDetailLines(line: OrderLine): Buffer[] {
+/**
+ * A capo per parole su `width` colonne (T8): la prima riga inizia con `prefix`, le
+ * successive rientrano sotto il testo (non sotto il prefisso). Parole più lunghe della
+ * riga vengono spezzate.
+ */
+export function wrapWithIndent(text: string, prefix: string, width = LINE_WIDTH): string[] {
+  const indent = " ".repeat(prefix.length);
+  const room = Math.max(8, width - prefix.length);
+  const words = text.trim().split(/\s+/).filter(Boolean);
+  const rows: string[] = [];
+  let current = "";
+  for (let word of words) {
+    while (word.length > room) {
+      if (current) {
+        rows.push(current);
+        current = "";
+      }
+      rows.push(word.slice(0, room));
+      word = word.slice(room);
+    }
+    if (!current) current = word;
+    else if (current.length + 1 + word.length <= room) current += ` ${word}`;
+    else {
+      rows.push(current);
+      current = word;
+    }
+  }
+  if (current || rows.length === 0) rows.push(current);
+  return rows.map((row, i) => (i === 0 ? prefix : indent) + row);
+}
+
+/** Aggiunge un piccolo spazio dopo ogni riga (interlinea più ariosa per il testo ingrandito). */
+function spaced(lines: Buffer[]): Buffer[] {
+  return lines.flatMap((l) => [l, CMD_LINE_GAP]);
+}
+
+function wrappedLines(text: string, prefix: string, width = LINE_WIDTH): Buffer[] {
+  return wrapWithIndent(text, prefix, width).map((row) => textLine(row));
+}
+
+/**
+ * Dettagli del piatto (varianti e note). Test in loco 3/11: la cucina faticava a leggere la
+ * comanda, quindi tutto il testo è più grande di un gradino: dettagli in doppia altezza
+ * (stessa larghezza, 48 colonne), nome piatto in doppia altezza e larghezza (24 colonne).
+ */
+function lineDetailLines(line: OrderLine, enlarged = true): Buffer[] {
   // Le rimozioni arrivano già come "NO …": il "+" resta solo per le aggiunte.
-  const parts = (line.variants ?? []).map((v) => textLine(v.startsWith("NO ") ? `  ${v}` : `  + ${v}`));
+  const rows = (line.variants ?? []).flatMap((v) =>
+    v.startsWith("NO ") ? wrappedLines(v, "  ") : wrappedLines(v, "  + "),
+  );
   const note = line.notes?.trim();
-  if (note) parts.push(textLine(`  NOTA: ${note}`));
-  return parts;
+  if (note) rows.push(...wrappedLines(note, "  NOTA: "));
+  if (rows.length === 0) return [];
+  return enlarged ? [CMD_DOUBLE_HEIGHT, ...spaced(rows), CMD_NORMAL_SIZE] : rows;
 }
 
 export interface KitchenTicketParams {
@@ -52,14 +102,23 @@ export interface KitchenTicketParams {
   reprint?: boolean;
 }
 
-/** Riga articolo in doppia altezza (leggibile da lontano), dettagli in font normale. */
+/** Colonne disponibili con il carattere in doppia larghezza. */
+const DOUBLE_WIDTH_COLUMNS = Math.floor(LINE_WIDTH / 2);
+
+/** Riga articolo in doppia altezza e larghezza (leggibile da lontano), dettagli in doppia altezza. */
 function kitchenItemLines(line: OrderLine): Buffer[] {
   return [
-    CMD_DOUBLE_HEIGHT,
-    textLine(`${line.quantity} x ${line.name.toLocaleUpperCase("it-IT")}`),
+    CMD_DOUBLE_SIZE,
+    // Doppia larghezza: 24 colonne; a capo rientrato sotto il nome
+    ...spaced(wrappedLines(line.name.toLocaleUpperCase("it-IT"), `${line.quantity} x `, DOUBLE_WIDTH_COLUMNS)),
     CMD_NORMAL_SIZE,
     ...lineDetailLines(line),
   ];
+}
+
+/** Riga di servizio (intestazioni portata, HOLD) in doppia altezza. */
+function enlargedLine(text: string): Buffer[] {
+  return [CMD_DOUBLE_HEIGHT, textLine(text), CMD_NORMAL_SIZE];
 }
 
 function fineComandaLine(): Buffer {
@@ -73,7 +132,14 @@ function comandaHeader(tableLabel: string, reprint?: boolean, title?: string): B
   const parts: Buffer[] = [CMD_INIT, CMD_ALIGN_CENTER, CMD_DOUBLE_SIZE];
   if (reprint) parts.push(textLine("*** RISTAMPA ***"));
   if (title) parts.push(textLine(title));
-  parts.push(CMD_REVERSE_ON, textLine(` TAVOLO ${tableLabel} `), CMD_REVERSE_OFF);
+  // Numero del tavolo in triplo se entra in 16 colonne, altrimenti doppio.
+  const tableText = ` TAVOLO ${tableLabel} `;
+  parts.push(
+    tableText.length <= DOUBLE_WIDTH_COLUMNS - 2 ? CMD_TRIPLE_SIZE : CMD_DOUBLE_SIZE,
+    CMD_REVERSE_ON,
+    textLine(tableText),
+    CMD_REVERSE_OFF,
+  );
   parts.push(CMD_NORMAL_SIZE, CMD_ALIGN_LEFT, separatorLine());
   return parts;
 }
@@ -90,7 +156,7 @@ function comandaBody(lines: OrderLine[], hold?: boolean): Buffer[] {
   if (byCourse.size === 1 && byCourse.has(1)) {
     // Solo portata "Ora": formato semplice senza intestazioni di sezione.
     if (hold) {
-      parts.push(textLine("*** IN ATTESA / HOLD ***"));
+      parts.push(...enlargedLine("*** IN ATTESA / HOLD ***"));
     }
     for (const line of lines) {
       parts.push(...kitchenItemLines(line));
@@ -99,7 +165,7 @@ function comandaBody(lines: OrderLine[], hold?: boolean): Buffer[] {
     for (const course of [...byCourse.keys()].sort((a, b) => a - b)) {
       const courseLines = byCourse.get(course)!;
       const waiting = courseLines.every((l) => l.hold) ? " (in attesa)" : "";
-      parts.push(textLine(`-- ${courseLabel(course)}${waiting} --`));
+      parts.push(...enlargedLine(`-- ${courseLabel(course)}${waiting} --`));
       for (const line of courseLines) {
         parts.push(...kitchenItemLines(line));
       }
@@ -121,15 +187,17 @@ function comandaFooter(params: {
   const parts: Buffer[] = [
     separatorLine(),
     CMD_DOUBLE_HEIGHT,
-    textLine(`Data: ${date}  Ora: ${time}`),
-    CMD_NORMAL_SIZE,
-    textLine(`Ospiti: ${params.guests}`),
-    textLine(`Articoli: ${params.itemCount}`),
-    textLine(`Operatore: ${params.operatorName}`),
+    ...spaced([
+      textLine(`Data: ${date}  Ora: ${time}`),
+      textLine(`Ospiti: ${params.guests}`),
+      textLine(`Articoli: ${params.itemCount}`),
+      textLine(`Operatore: ${params.operatorName}`),
+    ]),
   ];
   if (params.reprint) {
-    parts.push(textLine("** Reprint **"));
+    parts.push(...spaced([textLine("** Reprint **")]));
   }
+  parts.push(CMD_NORMAL_SIZE);
   parts.push(fineComandaLine(), CMD_CUT);
   return parts;
 }
@@ -162,17 +230,26 @@ export interface GeneralTicketParams {
   guests: number;
   operatorName: string;
   sections: GeneralTicketSection[];
+  /** Ristampa per la cassa (F14): "*** RISTAMPA ***" e titolo dedicato */
+  reprint?: boolean;
+  title?: string;
 }
 
 /** Comanda generale: tutto l'invio di Spedisci in un unico ticket, diviso per reparto. */
 export function buildGeneralTicket(params: GeneralTicketParams): Buffer {
-  const parts: Buffer[] = comandaHeader(params.tableLabel, false, "COMANDA GENERALE");
+  const parts: Buffer[] = comandaHeader(
+    params.tableLabel,
+    params.reprint ?? false,
+    params.title ?? "COMANDA GENERALE",
+  );
   params.sections.forEach((section, i) => {
     if (i > 0) parts.push(textLine(""));
     parts.push(
+      CMD_DOUBLE_HEIGHT,
       CMD_REVERSE_ON,
       textLine(` ${section.workCenter.toUpperCase()} `),
       CMD_REVERSE_OFF,
+      CMD_NORMAL_SIZE,
       ...comandaBody(section.lines),
     );
   });
@@ -192,9 +269,18 @@ export interface CancelTicketParams {
   quantity: number;
   operatorName: string;
   authorizedBy: string;
+  /** Storno multiplo: più piatti sullo stesso ticket (al posto di itemName/quantity). */
+  items?: Array<{ name: string; quantity: number }>;
 }
 
 export function buildCancelTicket(params: CancelTicketParams): Buffer {
+  const items =
+    params.items && params.items.length > 0
+      ? params.items
+      : [{ name: params.itemName, quantity: params.quantity }];
+  // Stesso trattamento della comanda: titolo e tavolo in negativo, piatti in doppia
+  // larghezza e altezza, tutte le altre righe in doppia altezza.
+  const tableText = ` TAVOLO ${params.tableLabel} `;
   return concatBuffers(
     CMD_INIT,
     CMD_ALIGN_CENTER,
@@ -202,14 +288,27 @@ export function buildCancelTicket(params: CancelTicketParams): Buffer {
     CMD_REVERSE_ON,
     textLine("=== ANNULLO PIATTO ==="),
     CMD_REVERSE_OFF,
+    tableText.length <= DOUBLE_WIDTH_COLUMNS - 2 ? CMD_TRIPLE_SIZE : CMD_DOUBLE_SIZE,
+    CMD_REVERSE_ON,
+    textLine(tableText),
+    CMD_REVERSE_OFF,
     CMD_NORMAL_SIZE,
     CMD_ALIGN_LEFT,
-    textLine(`Tavolo: ${params.tableLabel}`),
-    textLine(`Qty: ${params.quantity} - ${params.itemName}`),
-    textLine(`Ora: ${new Date().toLocaleString("it-IT")}`),
-    textLine(`Operatore: ${params.operatorName}`),
-    textLine(`Autorizzato: ${params.authorizedBy}`),
-    textLine("*** VERIFICARE CON LA SALA ***"),
+    separatorLine(),
+    CMD_DOUBLE_SIZE,
+    ...items.flatMap((item) =>
+      spaced(wrappedLines(item.name.toLocaleUpperCase("it-IT"), `${item.quantity} x `, DOUBLE_WIDTH_COLUMNS)),
+    ),
+    CMD_NORMAL_SIZE,
+    separatorLine(),
+    CMD_DOUBLE_HEIGHT,
+    ...spaced([
+      textLine(`Ora: ${new Date().toLocaleString("it-IT")}`),
+      textLine(`Operatore: ${params.operatorName}`),
+      textLine(`Autorizzato: ${params.authorizedBy}`),
+      textLine("*** VERIFICARE CON LA SALA ***"),
+    ]),
+    CMD_NORMAL_SIZE,
     CMD_CUT,
   );
 }
@@ -219,6 +318,9 @@ export interface PrebillLine {
   quantity: number;
   unitPrice: number;
   lineTotal: number;
+  /** Aggiunte/rimozioni già formattate (es. "NO Cipolla", "Patatine") */
+  variants?: string[];
+  discountPercent?: number;
 }
 
 export interface PrebillTicketParams {
@@ -226,6 +328,12 @@ export interface PrebillTicketParams {
   lines: PrebillLine[];
   total: number;
   operatorName?: string;
+  /** Coperti del tavolo: sotto il totale stampa la quota a persona */
+  guests?: number;
+}
+
+function euroIt(value: number): string {
+  return value.toFixed(2).replace(".", ",");
 }
 
 export function buildPrebillTicket(params: PrebillTicketParams): Buffer {
@@ -236,23 +344,35 @@ export function buildPrebillTicket(params: PrebillTicketParams): Buffer {
     textLine("PRECONTO"),
     CMD_ALIGN_LEFT,
     textLine(`Tavolo: ${params.tableLabel}`),
-    textLine("---"),
+    separatorLine(),
   ];
 
+  // Una riga per voce con il prezzo a destra; il coperto arriva già per primo dal conto.
   for (const line of params.lines) {
-    parts.push(textLine(`${line.quantity}x ${line.name}`));
-    parts.push(textLine(`  € ${line.lineTotal.toFixed(2)}`));
+    parts.push(textLine(twoColumnLineIt(`${line.quantity}x ${line.name}`, line.lineTotal)));
+    if (line.quantity > 1) {
+      parts.push(textLine(`   ${line.quantity} x ${euroIt(line.unitPrice)}`));
+    }
+    for (const v of line.variants ?? []) {
+      parts.push(textLine(`   ${v}`));
+    }
+    if (line.discountPercent) {
+      parts.push(textLine(`   sconto ${String(line.discountPercent).replace(".", ",")}%`));
+    }
   }
 
   parts.push(
-    textLine("---"),
-    CMD_ALIGN_CENTER,
+    separatorLine(),
+    // Doppia dimensione: metà colonne
     CMD_DOUBLE_SIZE,
-    textLine(`TOTALE € ${params.total.toFixed(2)}`),
+    textLine(twoColumnLineIt("TOTALE", params.total, LINE_WIDTH / 2)),
     CMD_NORMAL_SIZE,
-    CMD_ALIGN_LEFT,
-    textLine(new Date().toLocaleString("it-IT")),
   );
+  if (params.guests && params.guests > 1) {
+    const perHead = Math.round((params.total / params.guests) * 100) / 100;
+    parts.push(textLine(twoColumnLineIt(`A persona (${params.guests} coperti)`, perHead)));
+  }
+  parts.push(textLine(""), textLine(new Date().toLocaleString("it-IT")));
 
   if (params.operatorName) {
     parts.push(textLine(`Operatore: ${params.operatorName}`));
@@ -349,7 +469,12 @@ export function buildCallCourseTicket(params: CallCourseTicketParams): Buffer {
   ];
 
   for (const line of params.lines) {
-    parts.push(textLine(`${line.quantity}x ${line.name}`), ...lineDetailLines(line));
+    parts.push(
+      CMD_DOUBLE_SIZE,
+      ...wrappedLines(line.name.toLocaleUpperCase("it-IT"), `${line.quantity} x `, DOUBLE_WIDTH_COLUMNS),
+      CMD_NORMAL_SIZE,
+      ...lineDetailLines(line),
+    );
   }
 
   parts.push(
@@ -412,6 +537,14 @@ export interface CashSessionReportTicketParams {
   sections: CashSessionReportRow[][];
   notes?: string | null;
   footer: string[];
+}
+
+/** Come twoColumnLine ma con la virgola decimale (preconto per il cliente). */
+export function twoColumnLineIt(label: string, amount: number, width = LINE_WIDTH): string {
+  const value = `${amount < 0 ? "-" : ""}€ ${euroIt(Math.abs(amount))}`;
+  const space = Math.max(1, width - value.length);
+  const left = label.length > space - 1 ? label.slice(0, space - 1) : label;
+  return left + " ".repeat(width - left.length - value.length) + value;
 }
 
 /** Riga a due colonne su LINE_WIDTH caratteri: etichetta a sinistra, importo a destra. */

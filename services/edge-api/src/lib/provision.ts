@@ -138,12 +138,21 @@ export async function provisionEdge(db: EdgeDatabase, apiToken: string) {
       .get();
     if (!existing) {
       db.insert(categoryRouting)
-        .values({ categoryId: cat.id, workCenter: "PIZZERIA" })
+        .values({ categoryId: cat.id, workCenter: defaultWorkCenterForCategory(cat.name) })
         .run();
     }
   }
 
   return handshake;
+}
+
+/**
+ * Reparto di partenza di una categoria nuova (modificabile in Impostazioni → Routing).
+ * Le salse escono in cucina; tutto il resto parte da Pizzeria come prima.
+ */
+export function defaultWorkCenterForCategory(name: Record<string, string> | undefined): "CUCINA" | "PIZZERIA" {
+  const it = (name?.it ?? Object.values(name ?? {})[0] ?? "").trim().toLowerCase();
+  return it === "salse" ? "CUCINA" : "PIZZERIA";
 }
 
 export function getMenuSnapshot(db: EdgeDatabase) {

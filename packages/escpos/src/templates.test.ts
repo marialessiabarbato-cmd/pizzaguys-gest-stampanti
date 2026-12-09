@@ -1,13 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { stripEscPos } from "./commands.js";
+import { CMD_LINE_GAP, stripEscPos } from "./commands.js";
 import {
   buildCallCourseTicket,
+  buildCancelTicket,
   buildCashSessionReportTicket,
   buildGeneralTicket,
   buildKitchenTicket,
   courseLabel,
   kitchenTicketPreview,
   twoColumnLine,
+  wrapWithIndent,
 } from "./templates.js";
 
 describe("kitchen ticket", () => {
@@ -139,8 +141,42 @@ describe("layout comanda reparto", () => {
     expect(text).toContain("\x1dB\x01 TAVOLO 18 \n\x1dB\x00");
   });
 
-  it("stampa gli articoli in doppia altezza e i dettagli in font normale", () => {
-    expect(buf.toString("latin1")).toContain("\x1d!\x011 x RAFFO GREZZA 0,5\n\x1d!\x00");
+  it("stampa gli articoli in doppia altezza e larghezza", () => {
+    const gap = CMD_LINE_GAP.toString("latin1");
+    expect(buf.toString("latin1")).toContain(`\x1d!\x111 x RAFFO GREZZA 0,5\n${gap}\x1d!\x00`);
+  });
+
+  it("il numero del tavolo è in triplo se entra in 16 colonne", () => {
+    expect(buf.toString("latin1")).toContain("\x1d!\x22\x1dB\x01 TAVOLO 18 \n\x1dB\x00");
+  });
+
+  it("varianti e note sono in doppia altezza (48 colonne)", () => {
+    const withNotes = buildKitchenTicket({
+      workCenter: "Pizzeria",
+      tableLabel: "T2",
+      guests: 2,
+      operatorName: "Mario",
+      lines: [{ name: "Margherita", quantity: 1, variants: ["NO Basilico"], notes: "ben cotta" }],
+    });
+    const gap = CMD_LINE_GAP.toString("latin1");
+    expect(withNotes.toString("latin1")).toContain(
+      `\x1d!\x01  NO Basilico\n${gap}  NOTA: ben cotta\n${gap}\x1d!\x00`,
+    );
+  });
+
+  it("un nome lungo va a capo a 24 colonne con rientro", () => {
+    const long = buildKitchenTicket({
+      workCenter: "Cucina",
+      tableLabel: "T2",
+      guests: 2,
+      operatorName: "Mario",
+      lines: [{ name: "Spaghetti alla chitarra con vongole veraci e pomodorini", quantity: 2 }],
+    });
+    const rows = stripEscPos(long)
+      .split("\n")
+      .filter((r) => r.startsWith("2 x ") || r.startsWith("    "));
+    expect(rows.length).toBeGreaterThan(1);
+    expect(rows.every((r) => r.length <= 24)).toBe(true);
   });
 
   it("chiude con data/ora e Fine Comanda a tutta larghezza", () => {
@@ -205,5 +241,58 @@ describe("report chiusura cassa", () => {
     expect(text).toContain("CHIUSURA CASSA CENA");
     expect(text).toContain("NOTA: resto sbagliato");
     expect(text).toContain("*** DOCUMENTO NON FISCALE ***");
+  });
+});
+
+describe("a capo a 48 colonne (T8)", () => {
+  it("rientra le righe successive sotto il testo", () => {
+    const rows = wrapWithIndent(
+      "senza cipolla e con la mozzarella ben cotta, impasto integrale per il bambino",
+      "  NOTA: ",
+    );
+    expect(rows.length).toBeGreaterThan(1);
+    expect(rows.every((r) => r.length <= 48)).toBe(true);
+    expect(rows[0]?.startsWith("  NOTA: senza")).toBe(true);
+    expect(rows[1]?.startsWith("        ")).toBe(true);
+    expect(rows[1]?.[8]).not.toBe(" ");
+  });
+
+  it("spezza le parole più lunghe della riga e lascia intatte le righe corte", () => {
+    expect(wrapWithIndent("MARGHERITA", "2 x ")).toEqual(["2 x MARGHERITA"]);
+    const long = wrapWithIndent("X".repeat(60), "1 x ");
+    expect(long.every((r) => r.length <= 48)).toBe(true);
+    expect(long.join("").replace(/[ 1x]/g, "")).toHaveLength(60);
+  });
+});
+
+describe("ticket annullo piatto", () => {
+  const base = { tableLabel: "T4", operatorName: "Mario", authorizedBy: "Mario" };
+
+  it("tavolo in triplo e piatti in doppia larghezza/altezza come la comanda", () => {
+    const buf = buildCancelTicket({ ...base, itemName: "Margherita", quantity: 2 });
+    expect(buf.includes(Buffer.from([0x1d, 0x21, 0x22]))).toBe(true); // GS ! 0x22: triplo (tavolo)
+    expect(buf.includes(Buffer.from([0x1d, 0x21, 0x11]))).toBe(true); // GS ! 0x11: doppio
+    expect(buf.includes(Buffer.from([0x1d, 0x21, 0x01]))).toBe(true); // GS ! 0x01: righe di servizio
+    const text = stripEscPos(buf);
+    expect(text).toContain("ANNULLO PIATTO");
+    expect(text).toContain("TAVOLO T4");
+    expect(text).toContain("2 x MARGHERITA");
+  });
+
+  it("storno multiplo: tutti i piatti sullo stesso ticket e nome lungo a capo su 24 colonne", () => {
+    const buf = buildCancelTicket({
+      ...base,
+      itemName: "",
+      quantity: 0,
+      items: [
+        { name: "Pizza Uno", quantity: 1 },
+        { name: "Pizza con nome molto lungo da andare a capo", quantity: 3 },
+      ],
+    });
+    const rows = stripEscPos(buf).split("\n");
+    expect(rows).toContain("1 x PIZZA UNO");
+    const longRows = rows.filter((r) => /NOME|LUNGO|CAPO|ANDARE/.test(r));
+    expect(longRows.length).toBeGreaterThan(1);
+    expect(longRows.every((r) => r.length <= 24)).toBe(true);
   });
 });

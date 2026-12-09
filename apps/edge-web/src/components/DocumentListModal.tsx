@@ -3,7 +3,7 @@ import { Button } from "@pizzaguys/ui";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { edgeApi, edgeApiDownload } from "../lib/api";
 import { DocumentOrderDetailsModal } from "./DocumentOrderDetailsModal";
-import { ConfirmModal } from "./ConfirmModal";
+import { ManagerAuthModal, type ManagerAuthValues } from "./ManagerAuthModal";
 import {
   PAYMENT_LABELS,
   PaymentMethodChangeModal,
@@ -32,6 +32,7 @@ interface FiscalDocumentRow {
   invoiceId?: string | null;
   tableId?: string | null;
   receipt: {
+    id?: string;
     lines: Array<{ name: string; quantity: number; unitPrice: number; vatRate: number }>;
     total: number;
     change?: number;
@@ -144,6 +145,7 @@ export function DocumentListModal({
   const [showPaymentEdit, setShowPaymentEdit] = useState(false);
   const [confirmVoid, setConfirmVoid] = useState(false);
   const [confirmVoidRestore, setConfirmVoidRestore] = useState(false);
+  const [voidError, setVoidError] = useState("");
   const [showOrderDetails, setShowOrderDetails] = useState(false);
 
   const selected = useMemo(
@@ -167,6 +169,7 @@ export function DocumentListModal({
   const canProforma = Boolean(
     selected && (selected.documentType === "INVOICE" || selected.invoiceId),
   );
+  const isRtDoc = Boolean(selected?.receipt.id?.startsWith("RT-"));
   const canVoidRestore = Boolean(selected?.tableId && selected.status !== "VOIDED");
 
   const load = useCallback(async () => {
@@ -233,10 +236,15 @@ export function DocumentListModal({
     setMessage("");
     setError("");
     try {
-      const result = await edgeApi<{ path: string }>(`/api/fiscal-documents/${selected.id}/reprint`, {
-        method: "POST",
-      });
-      setMessage(`Ristampa salvata: ${result.path}`);
+      const result = await edgeApi<{ path: string; printed?: boolean; printWarnings?: string[] }>(
+        `/api/fiscal-documents/${selected.id}/reprint`,
+        { method: "POST" },
+      );
+      if (result.printed === false) {
+        setError(result.printWarnings?.join(" · ") || "Ristampa non riuscita: controlla la stampante Bar");
+      } else {
+        setMessage("Copia non fiscale stampata sulla stampante Bar");
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Errore ristampa");
     } finally {
@@ -250,11 +258,15 @@ export function DocumentListModal({
     setMessage("");
     setError("");
     try {
-      const result = await edgeApi<{ path: string }>(
+      const result = await edgeApi<{ path: string; printed?: boolean; printWarnings?: string[] }>(
         `/api/fiscal-documents/${selected.id}/reprint-proforma`,
         { method: "POST" },
       );
-      setMessage(`Proforma salvata: ${result.path}`);
+      if (result.printed === false) {
+        setError(result.printWarnings?.join(" · ") || "Proforma non stampata: controlla la stampante Bar");
+      } else {
+        setMessage("Proforma stampata sulla stampante Bar");
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Errore ristampa proforma");
     } finally {
@@ -262,37 +274,39 @@ export function DocumentListModal({
     }
   };
 
-  const voidDocument = async () => {
+  const voidDocument = async (v: ManagerAuthValues) => {
     if (!selected) return;
     setActionLoading(true);
     setMessage("");
+    setVoidError("");
     try {
       await edgeApi(`/api/fiscal-documents/${selected.id}/void`, {
         method: "POST",
-        body: JSON.stringify({ staffId: operatorId }),
+        body: JSON.stringify({ managerPin: v.pin, reason: v.reason, rtVoidNumber: v.rtNumber || undefined }),
       });
       setConfirmVoid(false);
       setMessage("Documento annullato");
       await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Errore annullo");
+      setVoidError(err instanceof Error ? err.message : "Errore annullo");
     } finally {
       setActionLoading(false);
     }
   };
 
-  const voidAndRestore = async () => {
+  const voidAndRestore = async (v: ManagerAuthValues) => {
     if (!selected) return;
     setActionLoading(true);
     setMessage("");
     setError("");
+    setVoidError("");
     try {
       const result = await edgeApi<{
         tableId: string;
         tableLabel: string | null;
       }>(`/api/fiscal-documents/${selected.id}/void-restore`, {
         method: "POST",
-        body: JSON.stringify({ staffId: operatorId }),
+        body: JSON.stringify({ managerPin: v.pin, reason: v.reason, rtVoidNumber: v.rtNumber || undefined }),
       });
       setConfirmVoidRestore(false);
       setMessage(
@@ -300,7 +314,7 @@ export function DocumentListModal({
       );
       await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Errore annulla e ripristina");
+      setVoidError(err instanceof Error ? err.message : "Errore annulla e ripristina");
     } finally {
       setActionLoading(false);
     }
@@ -609,24 +623,36 @@ export function DocumentListModal({
       )}
 
       {confirmVoid && selected && (
-        <ConfirmModal
+        <ManagerAuthModal
           title="Annullare il documento?"
-          message={`Confermi l'annullo di ${typeLabel(selected.documentType)} #${selected.documentNumber} (${euro(selected.total)})? Il conto non verrà ripristinato.`}
+          message={`Annullo di ${typeLabel(selected.documentType)} #${selected.documentNumber} (${euro(selected.total)}). Il conto non verrà ripristinato.${isRtDoc ? " Annulla prima lo scontrino dal pannello dell'RT e inserisci il numero del documento di annullo." : ""}`}
           confirmLabel="Annulla documento"
-          variant="danger"
-          onConfirm={() => void voidDocument()}
-          onCancel={() => setConfirmVoid(false)}
+          rtNumberLabel={isRtDoc ? "N. documento di annullo sull'RT" : undefined}
+          rtNumberRequired={isRtDoc}
+          busy={actionLoading}
+          error={voidError}
+          onConfirm={(v) => void voidDocument(v)}
+          onCancel={() => {
+            setConfirmVoid(false);
+            setVoidError("");
+          }}
         />
       )}
 
       {confirmVoidRestore && selected && (
-        <ConfirmModal
+        <ManagerAuthModal
           title="Annulla e ripristina?"
-          message={`Annulla ${typeLabel(selected.documentType)} #${selected.documentNumber} e riapre il conto sul tavolo ${selected.tableLabel ?? "—"}. Il tavolo deve essere libero.`}
+          message={`Annulla ${typeLabel(selected.documentType)} #${selected.documentNumber} e riapre il conto sul tavolo ${selected.tableLabel ?? "—"}. Il tavolo deve essere libero.${isRtDoc ? " Annulla prima lo scontrino dal pannello dell'RT e inserisci il numero del documento di annullo." : ""}`}
           confirmLabel="Annulla e ripristina"
-          variant="danger"
-          onConfirm={() => void voidAndRestore()}
-          onCancel={() => setConfirmVoidRestore(false)}
+          rtNumberLabel={isRtDoc ? "N. documento di annullo sull'RT" : undefined}
+          rtNumberRequired={isRtDoc}
+          busy={actionLoading}
+          error={voidError}
+          onConfirm={(v) => void voidAndRestore(v)}
+          onCancel={() => {
+            setConfirmVoidRestore(false);
+            setVoidError("");
+          }}
         />
       )}
 

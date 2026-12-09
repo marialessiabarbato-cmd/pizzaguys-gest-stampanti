@@ -1,6 +1,6 @@
 import { Button, useTheme } from "@pizzaguys/ui";
 
-export type EdgePage = "cassa" | "sala" | "stampanti" | "routing" | "staff" | "supporto";
+export type EdgePage = "cassa" | "sala" | "stampanti" | "routing" | "staff" | "dispositivi" | "rete" | "supporto";
 
 const NAV: { id: EdgePage; label: string }[] = [
   { id: "cassa", label: "Cassa" },
@@ -8,6 +8,8 @@ const NAV: { id: EdgePage; label: string }[] = [
   { id: "stampanti", label: "Stampanti" },
   { id: "routing", label: "Routing" },
   { id: "staff", label: "Staff" },
+  { id: "dispositivi", label: "Dispositivi" },
+  { id: "rete", label: "Stato rete" },
   { id: "supporto", label: "Segnala problema" },
 ];
 
@@ -25,8 +27,8 @@ export function Shell({
   const { toggleTheme } = useTheme();
 
   return (
-    <div className="flex min-h-screen">
-      <aside className="w-52 border-r border-[hsl(var(--pg-border))] p-4">
+    <div className="flex h-full min-h-0">
+      <aside className="w-52 shrink-0 overflow-y-auto border-r border-[hsl(var(--pg-border))] p-4">
         <p className="mb-1 text-lg font-bold">Main Station</p>
         {locationName && (
           <p className="mb-6 text-xs text-[hsl(var(--pg-muted-foreground))]">{locationName}</p>
@@ -56,7 +58,7 @@ export function Shell({
           </Button>
         </div>
       </aside>
-      <main className="flex-1 p-6">{children}</main>
+      <main className="min-w-0 flex-1 overflow-y-auto p-6">{children}</main>
     </div>
   );
 }

@@ -1,6 +1,6 @@
 import { calculateLinePrice } from "@pizzaguys/fiscal";
 import { isHeldCourse, type WsMessageType } from "@pizzaguys/types";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { normalizeCourse, stepLabel } from "./course";
 import { buildCartLine, mergeIntoCart, normalizeLineNote, variantsForProduct } from "./menu";
 import { formatTableLabel, resolveLiveTable } from "./table-display";
@@ -60,6 +60,8 @@ export interface PriceOverrideTarget {
 }
 
 interface DraftResponse {
+  /** Portate Segue spedite e ancora in attesa di Marcia */
+  heldCourses?: number[];
   draft: {
     lines: Array<{
       id: string;
@@ -82,6 +84,10 @@ interface DraftResponse {
     id: string;
     lines: Array<{
       id: string;
+      productId?: string;
+      course?: number;
+      notes?: string;
+      dessertDefer?: boolean;
       name: string;
       quantity: number;
       unitPrice: number;
@@ -133,6 +139,11 @@ export function useComanda(options: UseComandaOptions) {
 
   const [cart, setCart] = useState<CartLine[]>([]);
   const [submittedLines, setSubmittedLines] = useState<SubmittedLine[]>([]);
+  const [heldCourses, setHeldCourses] = useState<number[]>([]);
+  /** Tavolo di cui la bozza è stata caricata: prima non si tocca la copia sul dispositivo */
+  const loadedTableRef = useRef<string | null>(null);
+  /** Bozza recuperata dal dispositivo da rimandare all'Edge (T21) */
+  const restoredDraftRef = useRef<string | null>(null);
   /** Ultimo piatto aggiunto: guida avviso, evidenziazione riga e contatore menu. */
   const [lastAdded, setLastAdded] = useState<LastAddedLine | null>(null);
   const [selectedLineId, setSelectedLineId] = useState<string | null>(null);
@@ -190,6 +201,8 @@ export function useComanda(options: UseComandaOptions) {
         const lines = (await draftStore.load(tableId)) ?? [];
         setCart(lines);
         setSubmittedLines([]);
+        setHeldCourses([]);
+        loadedTableRef.current = tableId;
         return { cart: lines, submitted: [] as SubmittedLine[] };
       }
       const data = await api<DraftResponse>(`/api/orders?tableId=${tableId}`);
@@ -222,6 +235,10 @@ export function useComanda(options: UseComandaOptions) {
           submitted.push({
             orderId: order.id,
             lineId: line.id,
+            productId: line.productId,
+            course: line.course,
+            notes: line.notes,
+            dessertDefer: line.dessertDefer,
             name: line.name,
             quantity: line.quantity,
             unitPrice: line.unitPrice,
@@ -233,9 +250,25 @@ export function useComanda(options: UseComandaOptions) {
           });
         }
       }
-      setCart(cartLines);
+      // T21: pagina ricaricata mentre si ordinava. L'Edge riceve la bozza solo uscendo dal
+      // tavolo; se lì è vuota ma il dispositivo ne ha una, si riparte da quella.
+      let cartToUse = cartLines;
+      if (cartLines.length === 0 && draftStore) {
+        // Righe già spedite (es. dalla cassa) non tornano in bozza: niente ordini doppi
+        const sentIds = new Set(submitted.map((l) => l.lineId));
+        const local = ((await draftStore.load(tableId).catch(() => null)) ?? []).filter(
+          (l) => !sentIds.has(l.lineId),
+        );
+        if (local.length > 0) {
+          cartToUse = local;
+          restoredDraftRef.current = tableId;
+        }
+      }
+      setCart(cartToUse);
       setSubmittedLines(submitted);
-      return { cart: cartLines, submitted };
+      setHeldCourses(data.heldCourses ?? []);
+      loadedTableRef.current = tableId;
+      return { cart: cartToUse, submitted };
     },
     [api, isOffline, draftStore],
   );
@@ -259,17 +292,21 @@ export function useComanda(options: UseComandaOptions) {
 
   /** Svuota lo stato quando si esce dal tavolo. */
   const reset = useCallback(() => {
+    loadedTableRef.current = null;
     setCart([]);
     setSubmittedLines([]);
+    setHeldCourses([]);
     setSelectedLineId(null);
     setSelectedSubmittedId(null);
     setLastAdded(null);
   }, []);
 
-  // Bozza sempre salvata sul dispositivo (palmare): sopravvive a una perdita di rete.
+  // Bozza sempre salvata sul dispositivo (palmare): sopravvive a una perdita di rete e a un
+  // ricaricamento. Solo dopo aver caricato la bozza del tavolo; bozza svuotata = copia tolta.
   useEffect(() => {
-    if (!draftStore || !table || cart.length === 0) return;
-    void draftStore.save(table.id, cart, operator?.id ?? "");
+    if (!draftStore || !table || loadedTableRef.current !== table.id) return;
+    if (cart.length === 0) void draftStore.clear(table.id);
+    else void draftStore.save(table.id, cart, operator?.id ?? "");
   }, [cart, table, operator, draftStore]);
 
   const findCategory = (categoryId: string) =>
@@ -344,6 +381,42 @@ export function useComanda(options: UseComandaOptions) {
     });
   };
 
+  /**
+   * "+1" su una riga già spedita (es. un'altra acqua): stessa portata, varianti e nota in
+   * bozza, pronta da spedire. Il prezzo è quello di listino attuale.
+   */
+  const repeatSubmitted = (submitted: SubmittedLine) => {
+    if (!menu) return;
+    const product = menu.products.find((p) => p.id === submitted.productId);
+    if (!product) {
+      setMessage(`${submitted.name}: prodotto non più nel menu`);
+      return;
+    }
+    ensureLock(() => {
+      const line = buildCartLine(
+        product,
+        findCategory(product.categoryId),
+        channel,
+        menu.prices ?? [],
+        submitted.variants ?? [],
+        normalizeCourse(submitted.course ?? activeCourse),
+        submitted.forTableId && submitted.forTableLabel
+          ? { id: submitted.forTableId, label: submitted.forTableLabel }
+          : resolveOrderForTable(),
+      );
+      if ("error" in line) {
+        setMessage(line.error);
+        return;
+      }
+      const notes = normalizeLineNote(submitted.notes);
+      mergeCartLine({
+        ...line,
+        ...(notes ? { notes } : {}),
+        ...(submitted.dessertDefer ? { dessertDefer: true } : {}),
+      });
+    });
+  };
+
   const confirmVariants = (variants: VariantSelection[], note?: string) => {
     if (!variantProduct || !menu) return;
     const line = buildCartLine(
@@ -391,6 +464,16 @@ export function useComanda(options: UseComandaOptions) {
         lines: lines.map(mapLinePayload),
       }),
     });
+
+  // Bozza recuperata dal dispositivo: la si rimanda all'Edge, così la vede anche la cassa.
+  useEffect(() => {
+    if (!table || restoredDraftRef.current !== table.id || cart.length === 0 || !operator || isOffline) return;
+    restoredDraftRef.current = null;
+    void saveDraftOnEdge(cart)
+      .then(() => setMessage(`Bozza recuperata: ${cart.reduce((n, l) => n + l.quantity, 0)} piatti non ancora spediti`))
+      .catch(() => setMessage("Bozza recuperata dal dispositivo (non ancora salvata sull'Edge)"));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cart, table, operator, isOffline]);
 
   /** Salva la bozza sull'Edge (es. uscendo dal tavolo senza spedire). */
   const persistDraft = async () => {
@@ -482,6 +565,28 @@ export function useComanda(options: UseComandaOptions) {
       setWorkspaceTab("comanda");
       await onSubmitted?.({ remainingLines: remaining.length });
     } catch (err) {
+      // Risposta persa o in ritardo (es. cassa lenta): l'ordine potrebbe essere già registrato.
+      // Si chiede alla cassa: se i piatti risultano spediti non restano in bozza, così un
+      // secondo Spedisci non manda la comanda due volte in cucina.
+      const sentIds = new Set(
+        ((await reload(table.id).catch(() => null))?.submitted ?? []).map((l) => l.lineId),
+      );
+      if (toSend.every((l) => sentIds.has(l.lineId))) {
+        setCart(remaining);
+        setSelectedLineId(null);
+        if (remaining.length > 0) {
+          await saveDraftOnEdge(remaining).catch(() => undefined);
+          await draftStore?.save(table.id, remaining, operator.id);
+        } else {
+          await draftStore?.clear(table.id);
+        }
+        setMessage("Spedito — la cassa ha risposto in ritardo, ma la comanda è arrivata");
+        setWorkspaceTab("comanda");
+        await onSubmitted?.({ remainingLines: remaining.length });
+        return;
+      }
+      // Non spedita: si rimette la bozza com'era (il controllo potrebbe averla ricaricata)
+      setCart(cart);
       setMessage(err instanceof Error ? err.message : "Errore invio comanda");
     }
   };
@@ -495,6 +600,7 @@ export function useComanda(options: UseComandaOptions) {
         body: JSON.stringify({ tableId: table.id, course }),
       });
       printWarnings(result.printWarnings);
+      setHeldCourses((prev) => prev.filter((c) => c !== course));
       setMessage(`Marcia — ${stepLabel(course)} inviata in cucina`);
     } catch (err) {
       setMessage(err instanceof Error ? err.message : "Marcia non riuscita");
@@ -552,6 +658,43 @@ export function useComanda(options: UseComandaOptions) {
     } finally {
       setConfirmStorno(null);
       setStornoQtyTarget(null);
+    }
+  };
+
+  /** Storno multiplo: un solo invio, un ticket ANNULLO per reparto. */
+  const executeStornoBatch = async (targets: SubmittedLine[]) => {
+    if (!operator || targets.length === 0) return;
+    try {
+      const result = await api<{
+        voided: Array<{ orderId: string; lineId: string; quantity: number }>;
+        skipped?: Array<{ lineId: string; name?: string; error: string }>;
+        printWarnings?: string[];
+      }>("/api/orders/storno-batch", {
+        method: "POST",
+        body: JSON.stringify({
+          lines: targets.map((l) => ({ orderId: l.orderId, lineId: l.lineId })),
+          operatorId: operator.id,
+          operatorName,
+        }),
+      });
+      printWarnings(result.printWarnings);
+      const done = new Map(result.voided.map((v) => [v.lineId, v.quantity]));
+      setSubmittedLines((prev) =>
+        prev.map((l) =>
+          done.has(l.lineId) ? { ...l, voidedQuantity: (l.voidedQuantity ?? 0) + (done.get(l.lineId) ?? 0) } : l,
+        ),
+      );
+      setSelectedSubmittedId(null);
+      const skipped = result.skipped ?? [];
+      setMessage(
+        skipped.length > 0
+          ? `Stornati ${result.voided.length} piatti — ${skipped.length} non stornabili (${skipped
+              .map((s) => s.name ?? "riga")
+              .join(", ")}: ${skipped[0]!.error})`
+          : `Storno di ${result.voided.length} ${result.voided.length === 1 ? "piatto" : "piatti"} inviato — ticket ANNULLO stampato`,
+      );
+    } catch {
+      setMessage("Storno non riuscito — riprova");
     }
   };
 
@@ -694,6 +837,7 @@ export function useComanda(options: UseComandaOptions) {
     cart,
     setCart,
     submittedLines,
+    heldCourses,
     lastAdded,
     // navigazione menu
     selectedCat,
@@ -756,7 +900,9 @@ export function useComanda(options: UseComandaOptions) {
     stornoQtyTarget,
     setStornoQtyTarget,
     requestStorno,
+    repeatSubmitted,
     executeStorno,
+    executeStornoBatch,
     priceOverrideTarget,
     setPriceOverrideTarget,
     openPriceOverride,

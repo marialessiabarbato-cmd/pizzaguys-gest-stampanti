@@ -8,7 +8,7 @@ import {
   stepLabel,
   suggestMarciaCourse,
 } from "./course";
-import { cartTotal, resolvePrice, tableOrderTotal, variantsForProduct } from "./menu";
+import { cartLineKey, cartTotal, resolvePrice, tableOrderTotal, variantsForProduct } from "./menu";
 import {
   compactMergedTableLabel,
   formatTableLabel,
@@ -21,6 +21,7 @@ import {
 import type { CartLine, LastAddedLine, LiveTable, Operator } from "./types";
 import { BottomSheet, SheetLayoutProvider, bottomSheetFooterClass } from "./ui/BottomSheet";
 import { ConfirmModal } from "./ui/ConfirmModal";
+import { BulkCourseSheet } from "./ui/BulkCourseSheet";
 import { CourseOptionsModal } from "./ui/CourseOptionsModal";
 import { CourseStepBar } from "./ui/CourseStepBar";
 import { MenuPanel } from "./ui/MenuPanel";
@@ -28,9 +29,13 @@ import { NoteModal } from "./ui/NoteModal";
 import { PinModal } from "./ui/PinModal";
 import { PriceOverrideModal } from "./ui/PriceOverrideModal";
 import { CashClosedBanner } from "./ui/CashClosedBanner";
+import { BulkStornoSheet } from "./ui/BulkStornoSheet";
 import { StornoQtyModal } from "./ui/StornoQtyModal";
 import { VariantSheet } from "./ui/VariantSheet";
 import type { Comanda } from "./useComanda";
+
+/** Come il breakpoint "tablet-l" di Tailwind, negato: telefono o tablet in verticale */
+const NARROW_QUERY = "not all and (orientation: landscape) and (min-width: 900px)";
 
 /**
  * - "handheld": palmare, schede Comanda/Menu (affiancate su tablet orizzontale), barre fisse in basso.
@@ -107,6 +112,42 @@ export function ComandaWorkspace({
 }) {
   const isCassa = layout === "cassa";
   const [courseModalLineId, setCourseModalLineId] = useState<string | null>(null);
+  // Telefono (non tablet orizzontale): scorrendo la lista verso il basso la barra in alto si
+  // compatta su una riga, scorrendo verso l'alto (o tornando in cima) si riapre.
+  const [narrowScreen, setNarrowScreen] = useState(
+    () => typeof window !== "undefined" && window.matchMedia(NARROW_QUERY).matches,
+  );
+  useEffect(() => {
+    const mq = window.matchMedia(NARROW_QUERY);
+    const onChange = () => setNarrowScreen(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+  /** Telefono / tablet verticale: azioni della riga nel pannello dal basso. */
+  const sheetMode = !isCassa && narrowScreen;
+  const [headerCompact, setHeaderCompact] = useState(false);
+  const lastScrollTop = useRef(0);
+  const onListScroll = (e: React.UIEvent<HTMLElement>) => {
+    if (layout === "cassa" || !narrowScreen) return;
+    // Usato con onScrollCapture: lo scroll non risale dal contenitore interno (es. griglia piatti)
+    const target = e.target as HTMLElement;
+    if (typeof target.scrollTop !== "number") return;
+    const top = target.scrollTop;
+    const delta = top - lastScrollTop.current;
+    lastScrollTop.current = top;
+    if (top < 24) setHeaderCompact(false);
+    else if (delta > 6) setHeaderCompact(true);
+    else if (delta < -6) setHeaderCompact(false);
+  };
+  useEffect(() => {
+    // Cambio tab: l'altra lista ha il suo scorrimento, si riparte con la barra aperta
+    lastScrollTop.current = 0;
+    setHeaderCompact(false);
+  }, [c.workspaceTab]);
+
+  /** Sposta in blocco: portata da cui si parte (tutti i suoi piatti preselezionati) */
+  const [bulkCourseFrom, setBulkCourseFrom] = useState<number | null>(null);
+  const [bulkStornoOpen, setBulkStornoOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const [marciaPicker, setMarciaPicker] = useState(false);
   const [exitConfirm, setExitConfirm] = useState(false);
@@ -117,6 +158,12 @@ export function ComandaWorkspace({
   // Se ne misura l'altezza reale per lasciare sotto la lista lo spazio giusto.
   const selectionBarRef = useRef<HTMLDivElement>(null);
   const [selectionBarHeight, setSelectionBarHeight] = useState(0);
+  /**
+   * Telefono: le azioni della riga stanno in un pannello dal basso che si apre solo
+   * toccando una riga. Aggiungere un piatto dal menu la seleziona ma non apre nulla,
+   * così la lista del menu resta libera.
+   */
+  const [lineSheetOpen, setLineSheetOpen] = useState(false);
   useEffect(() => {
     const el = selectionBarRef.current;
     if (!el) return;
@@ -146,6 +193,15 @@ export function ComandaWorkspace({
     };
   }, [lastAdded]);
 
+  // Riga sparita (spedita, eliminata, deselezionata altrove): il pannello si chiude e
+  // non si riapre da solo alla prossima aggiunta dal menu.
+  // Va prima del return "Caricamento menu…": gli hook devono essere sempre gli stessi a ogni render.
+  const hasSelection =
+    cart.some((l) => l.lineId === selectedLineId) || submittedLines.some((l) => l.lineId === selectedSubmittedId);
+  useEffect(() => {
+    if (!hasSelection) setLineSheetOpen(false);
+  }, [hasSelection]);
+
   if (!menu) {
     return (
       <div className="flex min-h-0 flex-1 items-center justify-center p-6 text-sm text-[hsl(var(--pg-muted-foreground))]">
@@ -173,14 +229,14 @@ export function ComandaWorkspace({
   }, {});
   const addedToastQty = addedToast ? (cart.find((l) => l.lineId === addedToast.lineId)?.quantity ?? 0) : 0;
   const groups = groupCartByCourse(cart);
-  const suggestedMarcia = suggestMarciaCourse(cart);
+  // Prima la bozza, poi le portate già spedite ancora in attesa (T23)
+  const suggestedMarcia = suggestMarciaCourse(cart) ?? c.heldCourses[0] ?? null;
   const needsLock = !hasLock && table.status !== "FREE";
   const canOpenTransfer =
     !isOffline &&
     table.status !== "FREE" &&
     table.status !== "SPLIT_IN_PROGRESS" &&
     (cart.length > 0 || submittedLines.length > 0);
-  const hasSelection = !!selectedLine || !!selectedSubmitted;
   const selectedProduct = selectedLine ? c.products.find((p) => p.id === selectedLine.productId) : undefined;
   const selectedLineHasVariants = selectedProduct
     ? variantsForProduct(selectedProduct, menu.variantGroups ?? []).length > 0
@@ -210,6 +266,24 @@ export function ComandaWorkspace({
     c.setCart((prev) =>
       prev.map((l) => (l.lineId === lineId ? { ...l, course: cn, hold: isHeldCourse(cn) } : l)),
     );
+  };
+
+  /** Sposta più righe della bozza in una portata; righe diventate uguali vengono unite. */
+  const moveLinesToCourse = (lineIds: string[], course: number) => {
+    const cn = normalizeCourse(course);
+    const ids = new Set(lineIds);
+    c.setCart((prev) => {
+      const moved = prev.map((l) => (ids.has(l.lineId) ? { ...l, course: cn, hold: isHeldCourse(cn) } : l));
+      const merged: CartLine[] = [];
+      for (const line of moved) {
+        const same = merged.find((m) => cartLineKey(m) === cartLineKey(line));
+        if (same) same.quantity += line.quantity;
+        else merged.push({ ...line });
+      }
+      return merged;
+    });
+    c.setSelectedLineId(null);
+    setBulkCourseFrom(null);
   };
 
   const executeEditConfirm = () => {
@@ -278,19 +352,36 @@ export function ComandaWorkspace({
   const selectLine = (lineId: string | null) => {
     c.setSelectedLineId(lineId);
     c.setSelectedSubmittedId(null);
+    setLineSheetOpen(!!lineId);
   };
   const selectSubmitted = (lineId: string | null) => {
     c.setSelectedSubmittedId(lineId);
     c.setSelectedLineId(null);
+    setLineSheetOpen(!!lineId);
   };
+  /** Telefono: tocco su una riga = apre sempre il pannello (non deseleziona). */
+  const toggleLine = (lineId: string, active: boolean) =>
+    sheetMode ? selectLine(lineId) : selectLine(active ? null : lineId);
+  const toggleSubmitted = (lineId: string, active: boolean) =>
+    sheetMode ? selectSubmitted(lineId) : selectSubmitted(active ? null : lineId);
 
   const comandaList = (
     <div ref={comandaRef} className="space-y-4 p-3">
       {submittedLines.length > 0 && (
         <section>
-          <h2 className="mb-2 text-xs font-semibold uppercase tracking-wide text-[hsl(var(--pg-muted-foreground))]">
-            Già inviati
-          </h2>
+          <div className="mb-2 flex items-center justify-between">
+            <h2 className="text-xs font-semibold uppercase tracking-wide text-[hsl(var(--pg-muted-foreground))]">
+              Già inviati
+            </h2>
+            <button
+              type="button"
+              disabled={needsLock}
+              onClick={() => setBulkStornoOpen(true)}
+              className="min-h-8 rounded-full border border-[hsl(var(--pg-border))] bg-[hsl(var(--pg-background))] px-3 text-xs font-semibold disabled:opacity-40"
+            >
+              Storna…
+            </button>
+          </div>
           <ul className="space-y-2">
             {submittedLines.map((l) => {
               const remaining = l.quantity - (l.voidedQuantity ?? 0);
@@ -306,7 +397,7 @@ export function ComandaWorkspace({
                 <li key={l.lineId}>
                   <button
                     type="button"
-                    onClick={() => selectSubmitted(active ? null : l.lineId)}
+                    onClick={() => toggleSubmitted(l.lineId, active)}
                     className={`flex min-h-14 w-full items-center gap-2 rounded-xl border px-4 py-3 text-left text-sm ${
                       active
                         ? "border-[hsl(var(--pg-primary))] bg-[hsl(var(--pg-primary))]/10"
@@ -324,8 +415,13 @@ export function ComandaWorkspace({
                         </span>
                       )}
                       {(l.variants?.length ?? 0) > 0 && (
-                        <span className="block truncate text-xs text-[hsl(var(--pg-muted-foreground))]">
+                        <span className="block break-words text-xs text-[hsl(var(--pg-muted-foreground))]">
                           {(l.variants ?? []).map((v) => (v.type === "REMOVE" ? `−${v.name}` : `+${v.name}`)).join(", ")}
+                        </span>
+                      )}
+                      {l.notes && (
+                        <span className="mt-0.5 block break-words text-xs font-medium italic text-amber-700">
+                          Nota: {l.notes}
                         </span>
                       )}
                     </span>
@@ -374,12 +470,22 @@ export function ComandaWorkspace({
                   ({lines.reduce((n, l) => n + l.quantity, 0)})
                 </span>
               </span>
-              {/* Il HOLD non si sceglie: i Segue aspettano sempre la Marcia. */}
-              {!isOraCourse(course) && (
-                <span className="rounded-full bg-[hsl(var(--pg-background))] px-3 py-1 text-xs font-medium text-[hsl(var(--pg-muted-foreground))]">
-                  in attesa · Marcia
-                </span>
-              )}
+              <span className="flex items-center gap-2">
+                {/* Il HOLD non si sceglie: i Segue aspettano sempre la Marcia. */}
+                {!isOraCourse(course) && (
+                  <span className="rounded-full bg-[hsl(var(--pg-background))] px-3 py-1 text-xs font-medium text-[hsl(var(--pg-muted-foreground))]">
+                    in attesa · Marcia
+                  </span>
+                )}
+                <button
+                  type="button"
+                  disabled={needsLock}
+                  onClick={() => setBulkCourseFrom(course)}
+                  className="min-h-8 rounded-full border border-[hsl(var(--pg-border))] bg-[hsl(var(--pg-background))] px-3 text-xs font-semibold disabled:opacity-40"
+                >
+                  Sposta…
+                </button>
+              </span>
             </div>
             <ul className="space-y-2">
               {lines.map((l) => {
@@ -392,7 +498,7 @@ export function ComandaWorkspace({
                       // Chiave nuova a ogni aggiunta per far ripartire l'animazione.
                       key={justAdded ? `added-${lastAdded.seq}` : "line"}
                       type="button"
-                      onClick={() => selectLine(active ? null : l.lineId)}
+                      onClick={() => toggleLine(l.lineId, active)}
                       className={`flex min-h-14 w-full items-center justify-between rounded-xl border px-4 py-3 text-left ${
                         justAdded ? "pg-added-flash " : ""
                       }${
@@ -411,7 +517,7 @@ export function ComandaWorkspace({
                           </span>
                         )}
                         {l.variants.length > 0 && (
-                          <p className="truncate text-xs text-[hsl(var(--pg-muted-foreground))]">
+                          <p className="break-words text-xs text-[hsl(var(--pg-muted-foreground))]">
                             {l.variants.map((v) => (v.type === "REMOVE" ? `−${v.name}` : `+${v.name}`)).join(", ")}
                           </p>
                         )}
@@ -443,8 +549,17 @@ export function ComandaWorkspace({
 
   const menuColumn = (
     <div className="flex h-full min-h-0 flex-col">
-      <CourseStepBar activeCourse={c.activeCourse} cart={cart} disabled={needsLock} onSelect={c.setActiveCourse} />
-      <div className={`min-h-0 flex-1 ${isCassa ? "flex flex-col" : "overflow-y-auto"}`}>
+      <CourseStepBar
+        activeCourse={c.activeCourse}
+        cart={cart}
+        disabled={needsLock}
+        compact={sheetMode}
+        onSelect={c.setActiveCourse}
+      />
+      <div
+        onScrollCapture={isCassa ? undefined : onListScroll}
+        className={`min-h-0 flex-1 ${isCassa ? "flex flex-col" : "overflow-y-auto"}`}
+      >
         <MenuPanel
           menu={menu}
           categories={c.categories}
@@ -459,6 +574,7 @@ export function ComandaWorkspace({
           cartQtyByProduct={cartQtyByProduct}
           lastAdded={lastAdded}
           variant={isCassa ? "grid" : "list"}
+          compactFilters={!isCassa}
         />
       </div>
     </div>
@@ -491,44 +607,110 @@ export function ComandaWorkspace({
       </div>
     ) : null;
 
-  const selectionBar = hasSelection ? (
-    <div className="pointer-events-auto border-t border-[hsl(var(--pg-border))] bg-[hsl(var(--pg-background))]/95 px-3 py-2.5 backdrop-blur-sm">
-      <div className="mx-auto flex max-w-3xl flex-wrap justify-center gap-2">
-        {selectedLine && (
-          <>
-            <ActionChip label="−" disabled={needsLock} onClick={() => requestQtyChange(-1)} />
-            <ActionChip label="+" disabled={needsLock} onClick={() => requestQtyChange(1)} />
-            {selectedLineHasVariants && (
-              <ActionChip label="Modifica" disabled={needsLock} onClick={() => c.editVariants(selectedLine)} />
+  /** Chiude il pannello del telefono prima di aprire un'altra finestra (nota, prezzo...). */
+  const thenCloseSheet = (fn: () => void) => () => {
+    if (sheetMode) setLineSheetOpen(false);
+    fn();
+  };
+
+  const lineActionChips = (
+    <>
+      {selectedLine && (
+        <>
+          <ActionChip label="−" disabled={needsLock} onClick={() => requestQtyChange(-1)} />
+          <ActionChip label="+" disabled={needsLock} onClick={() => requestQtyChange(1)} />
+          {selectedLineHasVariants && (
+            <ActionChip
+              label="Modifica"
+              disabled={needsLock}
+              onClick={thenCloseSheet(() => c.editVariants(selectedLine))}
+            />
+          )}
+          <ActionChip
+            label="Nota"
+            disabled={needsLock}
+            onClick={thenCloseSheet(() => c.setNoteLineId(selectedLine.lineId))}
+          />
+          <ActionChip
+            label="Portata"
+            disabled={needsLock}
+            onClick={thenCloseSheet(() => setCourseModalLineId(selectedLine.lineId))}
+          />
+          <ActionChip
+            label="Prezzo"
+            disabled={needsLock}
+            onClick={thenCloseSheet(() => c.openPriceOverride({ kind: "cart", lineId: selectedLine.lineId }))}
+          />
+          <ActionChip
+            label="Elimina"
+            disabled={needsLock}
+            onClick={thenCloseSheet(() => setEditConfirm({ type: "delete", line: selectedLine }))}
+          />
+        </>
+      )}
+      {selectedSubmitted && !selectedLine && (
+        <>
+          <ActionChip
+            label="+1"
+            disabled={!selectedSubmitted.productId || cashClosed}
+            onClick={() => c.repeatSubmitted(selectedSubmitted)}
+          />
+          <ActionChip
+            label="Prezzo"
+            onClick={thenCloseSheet(() =>
+              c.openPriceOverride({ kind: "submitted", lineId: selectedSubmitted.lineId }),
             )}
-            <ActionChip label="Nota" disabled={needsLock} onClick={() => c.setNoteLineId(selectedLine.lineId)} />
-            <ActionChip label="Portata" disabled={needsLock} onClick={() => setCourseModalLineId(selectedLine.lineId)} />
-            <ActionChip
-              label="Prezzo"
-              disabled={needsLock}
-              onClick={() => c.openPriceOverride({ kind: "cart", lineId: selectedLine.lineId })}
-            />
-            <ActionChip
-              label="Elimina"
-              disabled={needsLock}
-              onClick={() => setEditConfirm({ type: "delete", line: selectedLine })}
-            />
-          </>
-        )}
-        {selectedSubmitted && !selectedLine && (
-          <>
-            <ActionChip
-              label="Prezzo"
-              onClick={() => c.openPriceOverride({ kind: "submitted", lineId: selectedSubmitted.lineId })}
-            />
-            <ActionChip label="Storno" onClick={() => c.requestStorno(selectedSubmitted)} />
-          </>
-        )}
-        {/* Nasconde il pannello per scorrere il menu: la riga resta, si riseleziona dalla comanda */}
-        <ActionChip label="✕" ariaLabel="Chiudi pannello" compact onClick={() => selectLine(null)} />
+          />
+          <ActionChip label="Storno" onClick={thenCloseSheet(() => c.requestStorno(selectedSubmitted))} />
+        </>
+      )}
+    </>
+  );
+
+  const selectionBar =
+    hasSelection && !sheetMode ? (
+      <div className="pointer-events-auto border-t border-[hsl(var(--pg-border))] bg-[hsl(var(--pg-background))]/95 px-3 py-2.5 backdrop-blur-sm">
+        <div className="mx-auto flex max-w-3xl flex-wrap justify-center gap-2">
+          {lineActionChips}
+          {/* Nasconde il pannello per scorrere il menu: la riga resta, si riseleziona dalla comanda */}
+          <ActionChip label="✕" ariaLabel="Chiudi pannello" compact onClick={() => selectLine(null)} />
+        </div>
       </div>
-    </div>
-  ) : null;
+    ) : null;
+
+  /** Riga a cui si riferisce il pannello del telefono. */
+  const sheetLine = selectedLine
+    ? { qty: selectedLine.quantity, name: selectedLine.name, sent: false }
+    : selectedSubmitted
+      ? { qty: selectedSubmitted.quantity, name: selectedSubmitted.name, sent: true }
+      : null;
+
+  const lineSheet =
+    sheetMode && lineSheetOpen && sheetLine ? (
+      <BottomSheet maxHeightClass="max-h-[70dvh]" widthClass="max-w-md" zClass="z-40" onDismiss={() => selectLine(null)}>
+        <div className="space-y-3 p-4">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <p className="text-xs font-semibold uppercase tracking-wider text-[hsl(var(--pg-muted-foreground))]">
+                {sheetLine.sent ? "Già inviato" : "In bozza"}
+              </p>
+              <p className="break-words text-lg font-semibold leading-tight">
+                {sheetLine.qty}× {sheetLine.name}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => selectLine(null)}
+              aria-label="Chiudi"
+              className="min-h-11 min-w-11 shrink-0 rounded-full text-xl text-[hsl(var(--pg-muted-foreground))]"
+            >
+              ✕
+            </button>
+          </div>
+          <div className="grid grid-cols-3 gap-2 [&>button]:min-h-14 [&>button]:text-base">{lineActionChips}</div>
+        </div>
+      </BottomSheet>
+    ) : null;
 
   const footerButtons = (
     <div className={`grid gap-2 ${c.hasPreconto ? "grid-cols-4" : "grid-cols-3"}`}>
@@ -566,9 +748,10 @@ export function ComandaWorkspace({
     </div>
   );
 
+  const compact = headerCompact && !isCassa;
   const header = (
-    <header className="shrink-0 border-b border-[hsl(var(--pg-border))]">
-      <div className="flex items-center gap-2 px-3 pt-2">
+    <header className="shrink-0 border-b border-[hsl(var(--pg-border))] transition-all">
+      <div className={`flex items-center gap-2 px-3 ${compact ? "py-1" : "pt-2"}`}>
         <button
           type="button"
           onClick={handleBack}
@@ -578,10 +761,20 @@ export function ComandaWorkspace({
         </button>
         <h1 className="min-w-0 flex-1 truncate text-base font-bold leading-tight">
           {compactMergedTableLabel(liveTable, tables)}
+          {compact && (
+            <span className="ml-2 text-xs font-medium text-[hsl(var(--pg-muted-foreground))]">
+              {formatUnionGuests(liveTable, tables) || ""}
+              {cartCount > 0 ? ` · ${cartCount} in bozza` : ""}
+            </span>
+          )}
         </h1>
         <p className="shrink-0 text-base font-bold tabular-nums">€{tableTotal.toFixed(2)}</p>
       </div>
-      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 px-3 pb-2 text-xs text-[hsl(var(--pg-muted-foreground))]">
+      <div
+        className={`flex flex-wrap items-center gap-x-1.5 gap-y-0.5 px-3 pb-2 text-xs text-[hsl(var(--pg-muted-foreground))] ${
+          compact ? "hidden" : ""
+        }`}
+      >
         <span>{operator.firstName}</span>
         <span aria-hidden>·</span>
         {onEditGuests ? (
@@ -721,6 +914,26 @@ export function ComandaWorkspace({
           variant={confirmCopy.variant}
           onConfirm={executeEditConfirm}
           onCancel={() => setEditConfirm(null)}
+        />
+      )}
+
+      {bulkStornoOpen && (
+        <BulkStornoSheet
+          lines={submittedLines}
+          onConfirm={(chosen) => {
+            setBulkStornoOpen(false);
+            void c.executeStornoBatch(chosen);
+          }}
+          onCancel={() => setBulkStornoOpen(false)}
+        />
+      )}
+
+      {bulkCourseFrom != null && cart.length > 0 && (
+        <BulkCourseSheet
+          cart={cart}
+          fromCourse={bulkCourseFrom}
+          onConfirm={moveLinesToCourse}
+          onCancel={() => setBulkCourseFrom(null)}
         />
       )}
 
@@ -948,7 +1161,11 @@ export function ComandaWorkspace({
         {messageBar}
 
         {/* Tab bar — solo portrait / schermi stretti */}
-        <nav className="flex shrink-0 gap-1 border-b border-[hsl(var(--pg-border))] bg-[hsl(var(--pg-muted))]/20 p-2 tablet-l:hidden">
+        <nav
+          className={`flex shrink-0 gap-1 border-b border-[hsl(var(--pg-border))] bg-[hsl(var(--pg-muted))]/20 tablet-l:hidden ${
+            headerCompact ? "p-1" : "p-2"
+          }`}
+        >
           <TabButton
             label="Comanda"
             badge={cartCount > 0 ? cartCount : undefined}
@@ -966,6 +1183,7 @@ export function ComandaWorkspace({
           style={{ paddingBottom: `calc(7rem + ${selectionBarHeight}px)` }}
         >
           <div
+            onScrollCapture={onListScroll}
             className={`min-h-0 flex-1 overflow-y-auto tablet-l:border-r tablet-l:border-[hsl(var(--pg-border))] ${
               showComanda ? "block" : "hidden"
             } tablet-l:block`}
@@ -988,6 +1206,7 @@ export function ComandaWorkspace({
           {footerButtons}
         </footer>
 
+        {lineSheet}
         {modals}
       </main>
     </SheetLayoutProvider>

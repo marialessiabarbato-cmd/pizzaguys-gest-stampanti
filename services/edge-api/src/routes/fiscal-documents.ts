@@ -6,6 +6,9 @@ import { join } from "node:path";
 import { sql } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { writeEdgeAudit } from "../lib/audit.js";
+import { printNonFiscalCopy, voidReceiptOnRt } from "../lib/payment.js";
+import { verifyManagerPin } from "../lib/staff-auth.js";
+import { reportPrintFailures } from "../lib/print-alerts.js";
 import {
   buildFiscalDocumentsCsv,
   getFiscalDocument,
@@ -58,6 +61,50 @@ function summarize(rows: ReturnType<typeof listFiscalDocuments>) {
   };
 }
 
+/**
+ * Annullo di un documento: richiede PIN di un responsabile, motivo e, per i documenti emessi
+ * dall'RT, la conferma dell'annullo sull'RT (automatica se il dispositivo la supporta,
+ * altrimenti il numero del documento di annullo fatto a mano sull'RT).
+ */
+async function authorizeVoid(
+  app: FastifyInstance,
+  doc: { id: string; receipt: { id: string } },
+  body: { managerPin?: string; reason?: string; rtVoidNumber?: string },
+): Promise<
+  | { ok: true; staffId: string; reason: string; rtVoidNumber?: string }
+  | { ok: false; status: number; error: string; code?: string }
+> {
+  const manager = await verifyManagerPin(app.edgeDb, body.managerPin ?? "");
+  if (!manager) {
+    return { ok: false, status: 403, error: "PIN responsabile non valido", code: "MANAGER_PIN_REQUIRED" };
+  }
+  const reason = (body.reason ?? "").trim();
+  if (reason.length < 3) {
+    return { ok: false, status: 400, error: "Motivo dell'annullo obbligatorio", code: "VOID_REASON_REQUIRED" };
+  }
+  let rtVoidNumber: string | undefined;
+  if (doc.receipt.id.startsWith("RT-")) {
+    const rt = await voidReceiptOnRt(doc.receipt.id, reason);
+    if (rt.success) {
+      rtVoidNumber = rt.voidDocumentId;
+    } else if (rt.unsupported) {
+      rtVoidNumber = body.rtVoidNumber?.trim();
+      if (!rtVoidNumber) {
+        return {
+          ok: false,
+          status: 409,
+          code: "RT_VOID_NUMBER_REQUIRED",
+          error:
+            "Annulla prima lo scontrino dal pannello dell'RT, poi inserisci il numero del documento di annullo",
+        };
+      }
+    } else {
+      return { ok: false, status: 502, error: rt.error ?? "Annullo sull'RT non riuscito" };
+    }
+  }
+  return { ok: true, staffId: manager.id, reason, rtVoidNumber };
+}
+
 export async function fiscalDocumentRoutes(app: FastifyInstance) {
   app.get("/api/fiscal-documents", async (req) => {
     const rows = listFiscalDocuments(app.edgeDb, parseListFilters(req.query as Record<string, unknown>));
@@ -101,14 +148,29 @@ export async function fiscalDocumentRoutes(app: FastifyInstance) {
     });
     await writeFile(txtPath, text, "utf8");
 
+    // Lo scontrino fiscale è ancora simulato: la ristampa esce come copia non fiscale sulla
+    // stampante Bar (prima veniva solo scritta su file e in sala non usciva nulla).
+    const printResult = await printNonFiscalCopy(
+      app.edgeDb,
+      text,
+      `reprint-${doc.id}-${stamp}`,
+      String(doc.meta?.tableLabel ?? doc.documentNumber ?? ""),
+    );
+    const printWarnings = reportPrintFailures(
+      app.edgeDb,
+      "COPIA_SCONTRINO",
+      String(doc.meta?.tableLabel ?? doc.documentNumber ?? doc.id),
+      [printResult],
+    );
+
     writeEdgeAudit(app.edgeDb, {
       staffId: doc.operatorStaffId ?? undefined,
       operation: "FISCAL_DOCUMENT_REPRINT",
       severity: "INFO",
-      nextState: { documentId: doc.id, path: txtPath },
+      nextState: { documentId: doc.id, path: txtPath, printed: printResult.success },
     });
 
-    return { ok: true, path: txtPath, preview: text };
+    return { ok: true, path: txtPath, preview: text, printed: printResult.success, printWarnings };
   });
 
   app.post<{ Params: { id: string } }>(
@@ -126,36 +188,62 @@ export async function fiscalDocumentRoutes(app: FastifyInstance) {
       const txtPath = join(PRINT_DIR, `${stamp}-proforma-${doc.id}.txt`);
       const text = formatProformaInvoiceText(doc, state?.locationName ?? undefined);
       await writeFile(txtPath, text, "utf8");
+      const printResult = await printNonFiscalCopy(
+        app.edgeDb,
+        text,
+        `proforma-${doc.id}-${stamp}`,
+        String(doc.meta?.tableLabel ?? doc.documentNumber ?? ""),
+      );
+      const printWarnings = reportPrintFailures(
+        app.edgeDb,
+        "COPIA_SCONTRINO",
+        String(doc.meta?.tableLabel ?? doc.documentNumber ?? doc.id),
+        [printResult],
+      );
 
       writeEdgeAudit(app.edgeDb, {
         staffId: doc.operatorStaffId ?? undefined,
         operation: "FISCAL_DOCUMENT_REPRINT_PROFORMA",
         severity: "INFO",
-        nextState: { documentId: doc.id, path: txtPath },
+        nextState: { documentId: doc.id, path: txtPath, printed: printResult.success },
       });
 
-      return { ok: true, path: txtPath, preview: text };
+      return { ok: true, path: txtPath, preview: text, printed: printResult.success, printWarnings };
     },
   );
 
   app.post<{ Params: { id: string } }>(
     "/api/fiscal-documents/:id/void-restore",
     async (req, reply) => {
-      const body = req.body as { staffId?: string };
-      if (!body?.staffId) {
-        return reply.status(400).send({ error: "staffId obbligatorio" });
+      const body = (req.body ?? {}) as {
+        managerPin?: string;
+        reason?: string;
+        rtVoidNumber?: string;
+      };
+      const doc = getFiscalDocument(app.edgeDb, req.params.id);
+      if (!doc) return reply.status(404).send({ error: "Documento non trovato" });
+      const auth = await authorizeVoid(app, doc, body);
+      if (!auth.ok) {
+        return reply.status(auth.status).send({ error: auth.error, code: auth.code });
       }
 
-      const result = voidAndRestoreFiscalDocument(app.edgeDb, req.params.id, body.staffId);
+      const result = voidAndRestoreFiscalDocument(
+        app.edgeDb,
+        req.params.id,
+        auth.staffId,
+        auth.reason + (auth.rtVoidNumber ? ` [annullo RT n. ${auth.rtVoidNumber}]` : ""),
+      );
       if (!result.ok) {
         return reply.status(result.status ?? 400).send({ error: result.error });
       }
 
       writeEdgeAudit(app.edgeDb, {
-        staffId: body.staffId,
+        staffId: auth.staffId,
         operation: "FISCAL_DOCUMENT_VOID_RESTORE",
         severity: "WARNING",
         nextState: {
+          reason: auth.reason,
+          rtVoidNumber: auth.rtVoidNumber ?? null,
           documentId: result.document.id,
           tableId: result.tableId,
           tableLabel: result.tableLabel,
@@ -174,28 +262,39 @@ export async function fiscalDocumentRoutes(app: FastifyInstance) {
   app.post<{ Params: { id: string } }>(
     "/api/fiscal-documents/:id/void",
     async (req, reply) => {
-      const body = req.body as { staffId?: string; reason?: string };
-      if (!body?.staffId) {
-        return reply.status(400).send({ error: "staffId obbligatorio" });
+      const body = (req.body ?? {}) as {
+        managerPin?: string;
+        reason?: string;
+        rtVoidNumber?: string;
+      };
+      const doc = getFiscalDocument(app.edgeDb, req.params.id);
+      if (!doc || doc.status === "VOIDED") {
+        return reply.status(404).send({ error: "Documento non trovato o già annullato" });
+      }
+      const auth = await authorizeVoid(app, doc, body);
+      if (!auth.ok) {
+        return reply.status(auth.status).send({ error: auth.error, code: auth.code });
       }
 
       const updated = voidFiscalDocument(app.edgeDb, req.params.id, {
-        staffId: body.staffId,
-        reason: body.reason,
+        staffId: auth.staffId,
+        reason: auth.reason + (auth.rtVoidNumber ? ` [annullo RT n. ${auth.rtVoidNumber}]` : ""),
       });
       if (!updated) {
         return reply.status(404).send({ error: "Documento non trovato o già annullato" });
       }
 
       writeEdgeAudit(app.edgeDb, {
-        staffId: body.staffId,
+        staffId: auth.staffId,
         operation: "FISCAL_DOCUMENT_VOID",
         severity: "WARNING",
         nextState: {
           documentId: updated.id,
           documentNumber: updated.documentNumber,
           total: updated.total,
-          reason: body.reason,
+          reason: auth.reason,
+          rtVoidNumber: auth.rtVoidNumber ?? null,
+          rtRef: doc.receipt.id.startsWith("RT-") ? doc.receipt.id : null,
         },
       });
 

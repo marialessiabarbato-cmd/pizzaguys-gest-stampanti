@@ -1,8 +1,12 @@
 import { edgeState } from "@pizzaguys/edge-db";
+import { getCloudStatus, getSyncQueueSummary, recordCloudOk } from "../lib/cloud-status.js";
 import { provisionEdgeSchema } from "@pizzaguys/validators";
 import { sql } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { checkUserAdmin } from "../lib/operator-sessions.js";
+import { pairingRequired } from "../lib/device-auth.js";
+import { buildNetworkStatus } from "../lib/network-status.js";
+import { checkPrinters } from "../lib/printer-monitor.js";
 import { getMenuSnapshot, provisionEdge } from "../lib/provision.js";
 import { getRestoreInfo } from "../lib/runtime-persistence.js";
 import { getCashSessionStatus, suggestCashService } from "../lib/cash-session.js";
@@ -50,8 +54,18 @@ export async function statusRoutes(app: FastifyInstance) {
       venueCapacityWarning: venueCheck.ok ? null : venueCheck.warning,
       shiftReminderSchedule: parseShiftReminderSchedule(state?.shiftReminderSchedule),
       runtimeRestore: getRestoreInfo(),
+      cloud: getCloudStatus(),
+      syncQueue: getSyncQueueSummary(app.edgeDb),
       cashSession: withSuggestedService(getCashSessionStatus(app.edgeDb)),
+      /** "off" = DEVICE_PAIRING=off: qualsiasi dispositivo sul Wi-Fi entra senza abbinamento. */
+      devicePairing: pairingRequired() ? "required" : "off",
     };
+  });
+
+  /** Centro stato rete (R4): semafori e cosa fare per ogni pezzo del locale. */
+  app.get<{ Querystring: { refresh?: string } }>("/api/network-status", async (req) => {
+    if (req.query.refresh === "1") await checkPrinters(app.edgeDb);
+    return buildNetworkStatus(app.edgeDb);
   });
 
   app.get("/api/menu", async (_req, reply) => {
@@ -79,6 +93,8 @@ export async function statusRoutes(app: FastifyInstance) {
 
     try {
       const result = await provisionEdge(app.edgeDb, parsed.data.apiToken);
+      // Handshake riuscito: il Cloud accetta il token, lo stato torna verde subito
+      recordCloudOk();
       return {
         ok: true,
         locationId: result.locationId,

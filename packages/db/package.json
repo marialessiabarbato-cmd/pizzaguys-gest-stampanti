@@ -28,7 +28,11 @@
     "seed:discount-presets": "tsx --env-file=../../.env src/seed-discount-presets.ts",
     "patch:allergens": "tsx --env-file=../../.env src/patch-menu-allergens.ts",
     "patch:variants": "tsx --env-file=../../.env src/patch-menu-variants.ts",
-    "patch:variants:reset": "tsx --env-file=../../.env src/patch-menu-variants-reset.ts"
+    "patch:variants:extra": "tsx --env-file=../../.env src/patch-menu-variants-extra.ts",
+    "patch:variants:aggiunte": "tsx --env-file=../../.env src/patch-menu-variants-aggiunte.ts",
+    "patch:variants:unifica": "tsx --env-file=../../.env src/patch-menu-variants-unifica.ts",
+    "patch:variants:reset": "tsx --env-file=../../.env src/patch-menu-variants-reset.ts",
+    "patch:salse": "tsx --env-file=../../.env src/patch-menu-salse.ts"
   },
   "dependencies": {
     "bcryptjs": "^3.0.2",

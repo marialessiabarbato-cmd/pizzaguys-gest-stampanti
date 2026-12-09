@@ -1,3 +1,4 @@
+import { printQueued } from "../lib/print-queue.js";
 import { randomUUID } from "node:crypto";
 import { buildCancelTicket, buildGeneralTicket, buildKitchenTicket } from "@pizzaguys/escpos";
 import { isLinePriceValid } from "@pizzaguys/fiscal";
@@ -8,13 +9,14 @@ import {
   callCourseSchema,
   releaseDessertSchema,
   setLinePriceSchema,
+  stornoBatchSchema,
   stornoLineSchema,
   updateTableGuestsSchema,
   upsertOrderSchema,
 } from "@pizzaguys/validators";
 import { eq, sql } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
-import { createHardwareBridge, type PrintResult } from "@pizzaguys/hardware-bridge";
+import type { PrintResult } from "@pizzaguys/hardware-bridge";
 import { writeEdgeAudit } from "../lib/audit.js";
 import { reportPrintFailures } from "../lib/print-alerts.js";
 import {
@@ -25,21 +27,27 @@ import { recordDayStorno } from "../lib/day-report-ledger.js";
 import { getMenuSnapshot } from "../lib/provision.js";
 import {
   bumpChargedGuests,
+  clearTableOrders,
   consumeDiscountToken,
   createDiscountToken,
+  getAnalyticSplit,
+  getHeldCourses,
   getKdsSnapshot,
   getOrder,
   getOrderByTable,
+  getRomanSplit,
   getSubmittedOrdersByTable,
   getTableRuntime,
   getUnionGuestTotal,
   applyGuestsByTable,
+  markKitchenSent,
   markOrderSubmitted,
   recordKdsCancellation,
   rebuildKdsTicketsForOrder,
   releaseLock,
   requestLock,
   setLineUnitPrice,
+  setTableFree,
   setTableOccupied,
   releaseDessertQueue,
   stornoLine,
@@ -61,8 +69,6 @@ import {
   effectiveCapacityForTable,
 } from "../lib/table-capacity.js";
 
-const PRINT_DIR = process.env.MOCK_PRINT_DIR ?? "./tmp/prints";
-const hardware = createHardwareBridge({ printDir: PRINT_DIR });
 
 type MenuProduct = {
   id: string;
@@ -138,7 +144,8 @@ function validateOrderLines(
         return { ok: false, error: `Prezzo non valido per ${line.name}` };
       }
     }
-    if (line.discountPercent && line.discountPercent > maxDiscount) {
+    // 100% = omaggio: ammesso (sempre con token PIN), oltre il massimo della sede.
+    if (line.discountPercent && line.discountPercent > maxDiscount && line.discountPercent < 100) {
       return { ok: false, error: `Sconto oltre il massimo (${maxDiscount}%)` };
     }
     if (line.discountPercent && line.discountPercent > 0 && !line.discountToken) {
@@ -148,14 +155,105 @@ function validateOrderLines(
   return { ok: true };
 }
 
+/**
+ * Dopo uno storno già registrato (stornoLine): ticket ANNULLO al reparto del piatto,
+ * registro storni del giorno, audit e aggiornamento KDS.
+ */
+async function printVoidedLine(
+  app: FastifyInstance,
+  params: {
+    order: TableOrder;
+    line: OrderLine;
+    quantity: number;
+    stornoBy: string;
+    staffId: string;
+    reason?: string;
+    /** Storno multiplo: il ticket di annullo viene stampato una volta sola a fine ciclo. */
+    skipPrint?: boolean;
+  },
+) {
+  const { order, line, quantity: qty, stornoBy } = params;
+  const tableLabel = resolveOrderTableLabel(app.edgeDb, order.tableId);
+  const payload = buildCancelTicket({
+    tableLabel,
+    itemName: line.name,
+    quantity: qty,
+    operatorName: order.operatorName,
+    authorizedBy: stornoBy,
+  });
+  // Annullo al reparto che ha ricevuto il piatto (prima andava sempre in Cucina)
+  const workCenter = createWorkCenterResolver(app.edgeDb)(line.productId);
+  const printer =
+    app.edgeDb.select().from(printers).where(eq(printers.workCenter, workCenter)).get() ??
+    app.edgeDb.select().from(printers).where(eq(printers.workCenter, "CUCINA")).get();
+  // Dolce ancora in coda (X DOLCE non premuto): in cucina non è mai arrivato, quindi non serve
+  // (e non deve uscire) un ticket di annullo. Resta registrato nel registro storni.
+  const neverReachedKitchen = line.dessertDefer === true;
+  const printResult: PrintResult = neverReachedKitchen || params.skipPrint
+    ? { success: true, printerId: "nessuna" }
+    : await printQueued(app.edgeDb, {
+        kind: "ANNULLO",
+        tableLabel: tableLabel,
+        printerId: printer?.id ?? "printer-cucina",
+        label: `storno-${line.id}`,
+        payload: payload,
+      });
+
+  const value = Math.round(line.unitPrice * qty * 100) / 100;
+  recordDayStorno(app.edgeDb, new Date().toISOString().slice(0, 10), {
+    at: new Date().toISOString(),
+    tableLabel,
+    itemName: line.name,
+    quantity: qty,
+    amount: value,
+    operatorName: stornoBy,
+  });
+  writeEdgeAudit(app.edgeDb, {
+    staffId: params.staffId,
+    operation: "ORDER_STORNO",
+    severity: "WARNING",
+    nextState: {
+      orderId: order.id,
+      tableId: order.tableId,
+      lineId: line.id,
+      itemName: line.name,
+      quantity: qty,
+      value,
+      operatorId: order.operatorId,
+      operatorName: order.operatorName,
+      stornoBy,
+      ...(params.reason ? { reason: params.reason } : {}),
+    },
+  });
+
+  const updatedOrder = getOrder(order.id);
+  if (updatedOrder) rebuildKdsTicketsForOrder(updatedOrder, tableLabel);
+  const cancellation = recordKdsCancellation({
+    tableLabel,
+    course: line.course ?? 1,
+    itemName: line.name,
+    quantity: qty,
+    cancelledAt: new Date().toISOString(),
+  });
+  broadcastKdsUpdate({ cancellation });
+
+  const printWarnings = reportPrintFailures(
+    app.edgeDb,
+    "ANNULLO",
+    tableLabel,
+    neverReachedKitchen || params.skipPrint ? [] : [printResult],
+  );
+  return { printResult, printWarnings, cancellation, neverReachedKitchen };
+}
+
 export async function orderRoutes(app: FastifyInstance) {
   app.get<{ Querystring: { tableId?: string } }>("/api/orders", async (req) => {
     if (req.query.tableId) {
       const draft = getOrderByTable(req.query.tableId);
       const submitted = getSubmittedOrdersByTable(req.query.tableId);
-      return { draft: draft ?? null, submitted };
+      return { draft: draft ?? null, submitted, heldCourses: getHeldCourses(req.query.tableId) };
     }
-    return { draft: null, submitted: [] };
+    return { draft: null, submitted: [], heldCourses: [] };
   });
 
   app.get("/api/kds/tickets", async () => getKdsSnapshot());
@@ -411,7 +509,7 @@ export async function orderRoutes(app: FastifyInstance) {
   });
 
   app.post<{ Params: { id: string } }>("/api/orders/:id/submit", async (req, reply) => {
-    const order = getOrder(req.params.id);
+    let order = getOrder(req.params.id);
     if (!order) return reply.status(404).send({ error: "Ordine non trovato" });
     if (order.submittedAt) return reply.status(409).send({ error: "Ordine già inviato" });
     if (!isCashSessionOpen(app.edgeDb)) return reply.status(409).send(CASH_SESSION_CLOSED);
@@ -428,6 +526,22 @@ export async function orderRoutes(app: FastifyInstance) {
           return reply.status(400).send({ error: "Token sconto non valido o già usato" });
         }
       }
+    }
+
+    // Dolci in coda (X DOLCE) solo se ordinati insieme al resto del pasto. Se l'invio contiene solo
+    // dolci, o X DOLCE è già stato premuto su questo tavolo, partono subito: altrimenti il cameriere
+    // vede "SPEDITO" ma in cucina non arriva nulla e il dolce non viene preparato.
+    const hasDeferredDessert = order.lines.some((l) => l.dessertDefer);
+    const hasOtherLines = order.lines.some((l) => !l.dessertDefer);
+    const dessertAlreadyReleased = getTableRuntime(order.tableId).dessertReleasedAt != null;
+    if (hasDeferredDessert && (!hasOtherLines || dessertAlreadyReleased)) {
+      order = {
+        ...order,
+        lines: order.lines.map((l) =>
+          l.dessertDefer ? { ...l, dessertDefer: false, course: 1, hold: false } : l,
+        ),
+      };
+      upsertOrder(order);
     }
 
     const table = app.edgeDb.select().from(tables).where(eq(tables.id, order.tableId)).get();
@@ -476,12 +590,13 @@ export async function orderRoutes(app: FastifyInstance) {
         hold,
         lines: ticketLines,
       });
-      const result = await hardware.printEscPos(
-        printer?.id ?? center.toLowerCase(),
-        payload,
-        order.id,
-        printer ? { host: printer.host, port: printer.port } : undefined,
-      );
+      const result = await printQueued(app.edgeDb, {
+        kind: "COMANDA",
+        tableLabel: ticketTableLabel,
+        printerId: printer?.id ?? center.toLowerCase(),
+        label: order.id,
+        payload: payload,
+      });
       printResults.push(result);
     }
 
@@ -497,16 +612,18 @@ export async function orderRoutes(app: FastifyInstance) {
         operatorName: order.operatorName,
         sections: generalSections.sort((a, b) => rank(a.workCenter) - rank(b.workCenter)),
       });
-      const result = await hardware.printEscPos(
-        barPrinter?.id ?? "bar",
-        payload,
-        `${order.id}-generale`,
-        barPrinter ? { host: barPrinter.host, port: barPrinter.port } : undefined,
-      );
+      const result = await printQueued(app.edgeDb, {
+        kind: "COMANDA",
+        tableLabel: ticketTableLabel,
+        printerId: barPrinter?.id ?? "bar",
+        label: `${order.id}-generale`,
+        payload: payload,
+      });
       printResults.push(result);
     }
 
     markOrderSubmitted(order.id);
+    markKitchenSent(order.tableId);
     rebuildKdsTicketsForOrder(getOrder(order.id)!, ticketTableLabel);
     broadcastKdsUpdate();
     setTableOccupied(order.tableId);
@@ -562,73 +679,234 @@ export async function orderRoutes(app: FastifyInstance) {
     const line = order.lines.find((l) => l.id === parsed.data.lineId);
     if (!line) return reply.status(404).send({ error: "Riga non trovata" });
 
-    const table = app.edgeDb.select().from(tables).where(eq(tables.id, order.tableId)).get();
     const qty = parsed.data.quantity ?? line.quantity - (line.voidedQuantity ?? 0);
-    const stornoBy = parsed.data.operatorName.trim();
-    const payload = buildCancelTicket({
-      tableLabel: resolveOrderTableLabel(app.edgeDb, order.tableId),
-      itemName: line.name,
+    const { printResult, printWarnings, cancellation } = await printVoidedLine(app, {
+      order,
+      line,
       quantity: qty,
-      operatorName: order.operatorName,
-      authorizedBy: stornoBy,
-    });
-    const cucinaPrinter = app.edgeDb
-      .select()
-      .from(printers)
-      .where(eq(printers.workCenter, "CUCINA"))
-      .get();
-    const printResult = await hardware.printEscPos(
-      cucinaPrinter?.id ?? "printer-cucina",
-      payload,
-      `storno-${parsed.data.lineId}`,
-      cucinaPrinter ? { host: cucinaPrinter.host, port: cucinaPrinter.port } : undefined,
-    );
-
-    const value = Math.round(line.unitPrice * qty * 100) / 100;
-    recordDayStorno(app.edgeDb, new Date().toISOString().slice(0, 10), {
-      at: new Date().toISOString(),
-      tableLabel: resolveOrderTableLabel(app.edgeDb, order.tableId),
-      itemName: line.name,
-      quantity: qty,
-      amount: value,
-      operatorName: stornoBy,
-    });
-    writeEdgeAudit(app.edgeDb, {
+      stornoBy: parsed.data.operatorName.trim(),
       staffId: operator.id,
-      operation: "ORDER_STORNO",
+    });
+    return { ok: true, line: result.line, printResult, printWarnings, cancellation };
+  });
+
+  /**
+   * Storno di più piatti già inviati (selezione multipla in comanda). Ogni riga viene stornata per
+   * intero; i piatti già pagati con uno split analitico vengono saltati e segnalati. Un solo ticket
+   * ANNULLO per reparto con tutti i piatti.
+   */
+  app.post("/api/orders/storno-batch", async (req, reply) => {
+    const parsed = stornoBatchSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: "Dati non validi", details: parsed.error.flatten() });
+    }
+    const operator = getActiveStaffById(app.edgeDb, parsed.data.operatorId);
+    if (!operator) return reply.status(401).send({ error: "Operatore non valido" });
+
+    const stornoBy = parsed.data.operatorName.trim();
+    const resolveCenter = createWorkCenterResolver(app.edgeDb);
+    const voided: Array<{ orderId: string; lineId: string; quantity: number }> = [];
+    const skipped: Array<{ lineId: string; name?: string; error: string }> = [];
+    const toPrint = new Map<string, { tableLabel: string; items: Array<{ name: string; quantity: number }>; order: TableOrder }>();
+    const printWarnings: string[] = [];
+
+    for (const target of parsed.data.lines) {
+      const order = getOrder(target.orderId);
+      const line = order?.lines.find((l) => l.id === target.lineId);
+      if (!order || !line) {
+        skipped.push({ lineId: target.lineId, error: "Riga non trovata" });
+        continue;
+      }
+      const qty = line.quantity - (line.voidedQuantity ?? 0);
+      const result = stornoLine(order.id, line.id, qty);
+      if (!result.ok) {
+        skipped.push({ lineId: line.id, name: line.name, error: result.error ?? "Storno non riuscito" });
+        continue;
+      }
+      const done = await printVoidedLine(app, {
+        order,
+        line,
+        quantity: qty,
+        stornoBy,
+        staffId: operator.id,
+        skipPrint: true,
+      });
+      voided.push({ orderId: order.id, lineId: line.id, quantity: qty });
+      if (!done.neverReachedKitchen) {
+        const center = resolveCenter(line.productId);
+        const entry = toPrint.get(center) ?? {
+          tableLabel: resolveOrderTableLabel(app.edgeDb, order.tableId),
+          items: [],
+          order,
+        };
+        entry.items.push({ name: line.name, quantity: qty });
+        toPrint.set(center, entry);
+      }
+    }
+
+    const printerList = app.edgeDb.select().from(printers).all();
+    const printResults: PrintResult[] = [];
+    for (const [center, entry] of toPrint) {
+      const printer =
+        printerList.find((p) => p.workCenter === center && p.enabled) ??
+        printerList.find((p) => p.workCenter === "CUCINA");
+      const payload = buildCancelTicket({
+        tableLabel: entry.tableLabel,
+        itemName: "",
+        quantity: 0,
+        items: entry.items,
+        operatorName: entry.order.operatorName,
+        authorizedBy: stornoBy,
+      });
+      const result = await printQueued(app.edgeDb, {
+        kind: "ANNULLO",
+        tableLabel: entry.tableLabel,
+        printerId: printer?.id ?? "printer-cucina",
+        label: `storno-batch-${randomUUID()}`,
+        payload,
+      });
+      printResults.push(result);
+      printWarnings.push(...reportPrintFailures(app.edgeDb, "ANNULLO", entry.tableLabel, [result]));
+    }
+
+    if (voided.length === 0) {
+      return reply.status(400).send({ error: skipped[0]?.error ?? "Nessun piatto stornato", skipped });
+    }
+    return { ok: true, voided, skipped, printResults, printWarnings };
+  });
+
+  /**
+   * Chiude un tavolo senza incasso (es. aperto per errore o per una dimostrazione), solo da
+   * cassa con PIN responsabile. I piatti già inviati vengono stornati e stampano l'annullo al
+   * reparto; la bozza non inviata viene scartata; coperti e tavolo tornano liberi.
+   */
+  app.post<{ Params: { id: string } }>("/api/tables/:id/close-without-payment", async (req, reply) => {
+    const body = req.body as { operatorId?: string; operatorName?: string; managerPin?: string };
+    if (!body.operatorId || !body.managerPin) {
+      return reply.status(400).send({ error: "operatorId e PIN responsabile richiesti" });
+    }
+    const operator = getActiveStaffById(app.edgeDb, body.operatorId);
+    if (!operator) return reply.status(401).send({ error: "Operatore non valido" });
+    const manager = await verifyManagerPin(app.edgeDb, body.managerPin);
+    if (!manager) return reply.status(401).send({ error: "PIN responsabile non valido" });
+
+    const tableId = req.params.id;
+    const roman = getRomanSplit(tableId);
+    const analytic = getAnalyticSplit(tableId);
+    if ((roman && roman.paidShares > 0) || analytic?.checks.some((c) => c.paid)) {
+      return reply.status(409).send({
+        error: "Il conto è già stato pagato in parte: completa l'incasso invece di chiudere il tavolo",
+      });
+    }
+
+    const stornoBy = `${manager.firstName} ${manager.lastName}`;
+    const voided: Array<{ itemName: string; quantity: number }> = [];
+    const printWarnings: string[] = [];
+    for (const order of getSubmittedOrdersByTable(tableId)) {
+      for (const line of order.lines) {
+        const qty = line.quantity - (line.voidedQuantity ?? 0);
+        if (qty <= 0) continue;
+        const current = getOrder(order.id) ?? order;
+        const result = stornoLine(order.id, line.id, qty);
+        if (!result.ok) continue;
+        const printed = await printVoidedLine(app, {
+          order: current,
+          line,
+          quantity: qty,
+          stornoBy,
+          staffId: manager.id,
+          reason: "Chiusura tavolo senza incasso",
+        });
+        voided.push({ itemName: line.name, quantity: qty });
+        printWarnings.push(...printed.printWarnings);
+      }
+    }
+
+    const tableLabel = resolveOrderTableLabel(app.edgeDb, tableId);
+    clearTableOrders(tableId);
+    setTableFree(tableId);
+    broadcastTableStatus(tableId, getTableRuntime(tableId).status);
+    writeEdgeAudit(app.edgeDb, {
+      staffId: manager.id,
+      operation: "TABLE_CLOSED_WITHOUT_PAYMENT",
       severity: "WARNING",
       nextState: {
-        orderId: order.id,
-        tableId: order.tableId,
-        lineId: parsed.data.lineId,
-        itemName: line.name,
-        quantity: qty,
-        value,
-        operatorId: order.operatorId,
-        operatorName: order.operatorName,
-        stornoBy,
+        tableId,
+        tableLabel,
+        voided,
+        requestedBy: `${operator.firstName} ${operator.lastName}`,
+        authorizedBy: stornoBy,
       },
     });
+    return { ok: true, tableId, voided, printWarnings };
+  });
 
-    const tableLabel = resolveOrderTableLabel(app.edgeDb, order.tableId);
-    const updatedOrder = getOrder(order.id)!;
-    rebuildKdsTicketsForOrder(updatedOrder, tableLabel);
-    const cancellation = recordKdsCancellation({
+  /**
+   * Copia di tutta la comanda del tavolo per la cassa (F14): un ticket "RISTAMPA — COPIA
+   * CASSA" sulla stampante Bar, diviso per reparto. Non va ai reparti né al KDS.
+   */
+  app.post<{ Params: { id: string } }>("/api/tables/:id/reprint-comanda", async (req, reply) => {
+    const body = (req.body ?? {}) as { operatorName?: string };
+    const tableId = req.params.id;
+    const submitted = getSubmittedOrdersByTable(tableId);
+    const resolveCenter = createWorkCenterResolver(app.edgeDb);
+    type TicketLine = {
+      name: string;
+      quantity: number;
+      variants: string[];
+      notes?: string;
+      course?: number;
+      hold?: boolean;
+    };
+    const byCenter = new Map<string, TicketLine[]>();
+    for (const order of submitted) {
+      for (const line of order.lines) {
+        const qty = line.quantity - (line.voidedQuantity ?? 0);
+        if (qty <= 0) continue;
+        const center = resolveCenter(line.productId);
+        byCenter.set(center, [
+          ...(byCenter.get(center) ?? []),
+          {
+            name: kitchenLineName(line),
+            quantity: qty,
+            variants: variantLabels(line),
+            notes: line.notes,
+            course: line.course,
+            hold: false,
+          },
+        ]);
+      }
+    }
+    if (byCenter.size === 0) return reply.status(400).send({ error: "Nessun piatto inviato da ristampare" });
+
+    const sectionOrder = ["BAR", "CUCINA", "PIZZERIA", "CHEF"];
+    const rank = (c: string) => (sectionOrder.includes(c) ? sectionOrder.indexOf(c) : sectionOrder.length);
+    const sections = [...byCenter.entries()]
+      .map(([workCenter, lines]) => ({ workCenter, lines }))
+      .sort((a, b) => rank(a.workCenter) - rank(b.workCenter));
+    const runtime = getTableRuntime(tableId);
+    const table = app.edgeDb.select().from(tables).where(eq(tables.id, tableId)).get();
+    const tableLabel = resolveOrderTableLabel(app.edgeDb, tableId);
+    const payload = buildGeneralTicket({
       tableLabel,
-      course: line.course ?? 1,
-      itemName: line.name,
-      quantity: qty,
-      cancelledAt: new Date().toISOString(),
+      guests: runtime.guests ?? table?.defaultGuests ?? 0,
+      operatorName: body.operatorName?.trim() || submitted[0]?.operatorName || "Cassa",
+      sections,
+      reprint: true,
+      title: "COPIA CASSA",
     });
-    broadcastKdsUpdate({ cancellation });
-
-    const printWarnings = reportPrintFailures(
-      app.edgeDb,
-      "ANNULLO",
-      resolveOrderTableLabel(app.edgeDb, order.tableId),
-      [printResult],
-    );
-    return { ok: true, line: result.line, printResult, printWarnings, cancellation };
+    const printerList = app.edgeDb.select().from(printers).all();
+    const barPrinter =
+      printerList.find((p) => p.workCenter === "BAR" && p.enabled) ?? printerList.find((p) => p.enabled);
+    const printResult = await printQueued(app.edgeDb, {
+      kind: "COPIA_CASSA",
+      tableLabel: tableLabel,
+      printerId: barPrinter?.id ?? "bar",
+      label: `copia-cassa-${tableId}-${Date.now()}`,
+      payload: payload,
+    });
+    const printWarnings = reportPrintFailures(app.edgeDb, "COMANDA", tableLabel, [printResult]);
+    return { ok: printResult.success, printWarnings };
   });
 
   app.post("/api/orders/line-price", async (req, reply) => {
@@ -690,6 +968,7 @@ export async function orderRoutes(app: FastifyInstance) {
     const table = app.edgeDb.select().from(tables).where(eq(tables.id, parsed.data.tableId)).get();
     const guestCount = getUnionGuestTotal(parsed.data.tableId) || table?.defaultGuests || 2;
     const released = releaseDessertQueue(parsed.data.tableId);
+    if (released.length > 0) markKitchenSent(parsed.data.tableId);
     const printResults: PrintResult[] = [];
 
     const printerList = app.edgeDb.select().from(printers).all();
@@ -707,12 +986,13 @@ export async function orderRoutes(app: FastifyInstance) {
           lines,
         });
         printResults.push(
-          await hardware.printEscPos(
-            printer?.id ?? center.toLowerCase(),
-            payload,
-            ticket.id,
-            printer ? { host: printer.host, port: printer.port } : undefined,
-          ),
+          await printQueued(app.edgeDb, {
+            kind: "DOLCI",
+            tableLabel: resolveOrderTableLabel(app.edgeDb, parsed.data.tableId),
+            printerId: printer?.id ?? center.toLowerCase(),
+            label: ticket.id,
+            payload: payload,
+          }),
         );
       }
     }
