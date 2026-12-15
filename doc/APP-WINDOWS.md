@@ -43,6 +43,11 @@ Per attivarla, in `edge.env`:
     FISCAL_BRIDGE_MODE=axonfpid
     AXONFPID_DIR=C:\AXONFPID_PRO_V7\CARTELLA_STAMPA
 
+In axonFPiD (Server di Stampa) va spuntata **"Attiva Ricerca Automatica File di Stampa su Cartella"**
+(cartella `C:\AXONFPID_PRO_V7\CARTELLA_STAMPA`, estensione `TXT`) e premuto Salva: senza, i file restano
+nella cartella e non stampa nulla. Le caselle "Attiva Annullo…" restano spente (la ristampa per timeout
+rischia scontrini doppi: la cassa gestisce già il timeout).
+
 poi chiudi e riapri l'app. axonFPiD deve essere avviato (o la cartella raggiungibile in rete se gira su
 un altro PC). Se `AXONFPID_DIR` manca l'Edge non parte e il motivo è nel log `edge-AAAA-MM-GG.log`.
 
@@ -57,6 +62,14 @@ Cosa fa oggi:
   numero della Z e lo registra, così la giornata si chiude e va al Cloud. HuBbì non invia mai la Z.
 - **Non ancora abilitati** (serve il protocollo ufficiale o una prova controllata): annullo/reso
   automatico, fattura, apertura cassetto. Il conto a 0 € (omaggio) non va all'RT.
+
+Prova del 15/12/2026 (RT 8AMTN027526): il file SF20 generato dalla cassa (`3/S/PROVA//1/0.10/1/10///0/`,
+`U/`, `5/1/0.10////PC//`) è stato stampato correttamente (documento 1936-0025, PROVA 10% 0,10, contanti):
+confermati reparto 1 = IVA 10%, quantità/prezzo e pagamento contanti 1/PC.
+Impostazioni axonFPiD necessarie: in "LOG e File di Risposta" la cartella LOG e Flag va messa su
+`CARTELLA_STAMPA` con **solo "Attiva Response XML"** spuntato (log e flag spenti, per non mettere altri
+file nella cartella di stampa). Risposta reale: `Response_PROVA03.xml` con ESITO OK, REPLY 00,
+DEVICE_STATUS 00, FISCAL_STATUS 02 (nessun numero documento: il numero RT non arriva alla cassa).
 
 Prima del servizio: prova a locale chiuso con il titolare, importo minimo, poi annullo dal pannello
 dell'RT. I campi SF20 marcati "DA VERIFICARE" in `services/hardware-bridge/src/axonfpid/sf20.ts`

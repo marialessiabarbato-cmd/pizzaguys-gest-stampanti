@@ -217,3 +217,15 @@ describe("AxonFpidFiscal con RT finto", () => {
     expect(z.unsupported).toBe(true);
   });
 });
+
+describe("Response reale dell'RT di Caserta (prova del 15/12/2026)", () => {
+  it("riconosce ESITO OK nel formato scritto da axonFPiD 6.1.2", () => {
+    const xml =
+      '<?xml version="1.0" encoding="UTF-8" standalone="true"?>\r\n<RESPONSE>\r\n  <ESITO>OK</ESITO>\r\n  <REPLY>00</REPLY>\r\n  <DEVICE_STATUS>00</DEVICE_STATUS>\r\n  <FISCAL_STATUS>02</FISCAL_STATUS>\r\n</RESPONSE>\r\n';
+    expect(isCompleteResponse(xml)).toBe(true);
+    const r = parseResponseXml(xml);
+    expect(r.ok).toBe(true);
+    expect(r.reply).toBe("00");
+    expect(r.fiscalStatus).toBe("02");
+  });
+});
