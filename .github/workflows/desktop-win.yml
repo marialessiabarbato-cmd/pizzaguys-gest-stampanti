@@ -1,0 +1,33 @@
+name: App Windows (ZIP)
+
+# Costruisce la versione ZIP dell'app Windows (apps/desktop) e la mette tra gli artifact del run:
+# dalla pagina del run su GitHub (sezione "Artifacts") si scarica PizzaGuys-<versione>-win-x64.
+on:
+  workflow_dispatch:
+  push:
+    branches: ["claude/**"]
+    paths:
+      - "apps/desktop/**"
+      - ".github/workflows/desktop-win.yml"
+
+jobs:
+  zip-win:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec turbo build --filter='!./apps/cloud-web' --filter='!./apps/cloud-api'
+      - run: pnpm --filter @pizzaguys/desktop zip:win
+      - id: ver
+        run: echo "v=$(node -p "require('./apps/desktop/package.json').version")" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PizzaGuys-${{ steps.ver.outputs.v }}-win-x64
+          path: apps/desktop/release/PizzaGuys-${{ steps.ver.outputs.v }}-win-x64.zip
+          compression-level: 0
+          retention-days: 30
