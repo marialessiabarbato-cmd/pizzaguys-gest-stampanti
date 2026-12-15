@@ -43,6 +43,11 @@ Per attivarla, in `edge.env`:
     FISCAL_BRIDGE_MODE=axonfpid
     AXONFPID_DIR=C:\AXONFPID_PRO_V7\CARTELLA_STAMPA
 
+In axonFPiD (Server di Stampa) va spuntata **"Attiva Ricerca Automatica File di Stampa su Cartella"**
+(cartella `C:\AXONFPID_PRO_V7\CARTELLA_STAMPA`, estensione `TXT`) e premuto Salva: senza, i file restano
+nella cartella e non stampa nulla. Le caselle "Attiva Annullo…" restano spente (la ristampa per timeout
+rischia scontrini doppi: la cassa gestisce già il timeout).
+
 poi chiudi e riapri l'app. axonFPiD deve essere avviato (o la cartella raggiungibile in rete se gira su
 un altro PC). Se `AXONFPID_DIR` manca l'Edge non parte e il motivo è nel log `edge-AAAA-MM-GG.log`.
 
