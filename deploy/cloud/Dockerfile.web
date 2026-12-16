@@ -1,0 +1,35 @@
+# Pannello SuperAdmin (cloud-web, Next.js).
+# NEXT_PUBLIC_CLOUD_API_URL viene scritto nel bundle al momento della build:
+# se cambia l'indirizzo dell'API va ricostruita l'immagine.
+FROM node:22-bookworm-slim AS base
+RUN corepack enable && corepack prepare pnpm@9.15.9 --activate
+WORKDIR /app
+
+FROM base AS deps
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml turbo.json tsconfig.base.json ./
+COPY apps/cloud-web/package.json apps/cloud-web/
+COPY packages/ui/package.json packages/ui/
+COPY packages/i18n/package.json packages/i18n/
+RUN pnpm install --frozen-lockfile
+
+FROM deps AS build
+ARG NEXT_PUBLIC_CLOUD_API_URL
+ENV NEXT_PUBLIC_CLOUD_API_URL=$NEXT_PUBLIC_CLOUD_API_URL
+ENV NEXT_TELEMETRY_DISABLED=1
+COPY packages/ui packages/ui
+COPY packages/i18n packages/i18n
+COPY apps/cloud-web apps/cloud-web
+RUN pnpm --filter @pizzaguys/i18n build
+RUN pnpm --filter @pizzaguys/ui build
+RUN pnpm --filter @pizzaguys/cloud-web build
+
+FROM node:22-bookworm-slim AS runner
+WORKDIR /app
+ENV NODE_ENV=production
+ENV NEXT_TELEMETRY_DISABLED=1
+COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/packages ./packages
+COPY --from=build /app/apps/cloud-web ./apps/cloud-web
+WORKDIR /app/apps/cloud-web
+EXPOSE 3000
+CMD ["node_modules/.bin/next", "start", "--port", "3000"]

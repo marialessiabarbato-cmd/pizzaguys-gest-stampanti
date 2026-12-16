@@ -1,0 +1,7 @@
+{$API_DOMAIN} {
+	reverse_proxy 127.0.0.1:{$API_HOST_PORT}
+}
+
+{$WEB_DOMAIN} {
+	reverse_proxy 127.0.0.1:{$WEB_HOST_PORT}
+}
