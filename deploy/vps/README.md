@@ -70,6 +70,28 @@ server {
 
 (stesso blocco per `admin.tuodominio.it` → `127.0.0.1:3000`, poi `certbot --nginx`).
 
+**A2. Il proxy è un Caddy in un container** (es. `dashboard-landing-caddy-1`): un container non
+vede `127.0.0.1` della VPS, quindi colleghiamo API e pannello alla rete Docker del Caddy.
+Imposta `PROXY_NETWORK` in `.env` (es. `dashboard-landing_default`), avvia con
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.proxy-esistente.yml up -d --build
+```
+
+e aggiungi al Caddyfile di quel Caddy:
+
+```caddy
+api.tuodominio.it {
+	reverse_proxy pizzaguys-api:4000
+}
+
+admin.tuodominio.it {
+	reverse_proxy pizzaguys-web:3000
+}
+```
+
+poi ricarica Caddy: `docker exec <container-caddy> caddy reload --config /etc/caddy/Caddyfile`.
+
 **B. Le porte 80 e 443 sono libere**: usa il Caddy incluso, che prende da solo i certificati.
 
 ```bash
