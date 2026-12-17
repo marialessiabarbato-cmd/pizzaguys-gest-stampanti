@@ -1,0 +1,103 @@
+# Cloud Pizza Guys su una VPS con Docker (es. Hostinger).
+# Uso: cp .env.example .env  →  compila .env  →  vedi README.md in questa cartella.
+#
+# API e pannello ascoltano solo su 127.0.0.1: il traffico da internet arriva dal
+# reverse proxy HTTPS già presente sulla VPS (Nginx, Traefik, Caddy...), oppure dal
+# Caddy incluso qui sotto (profilo "caddy") se le porte 80/443 sono libere.
+name: pizzaguys-cloud
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: pizzaguys
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?imposta POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: pizzaguys_cloud
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pizzaguys -d pizzaguys_cloud"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build:
+      context: ../..
+      dockerfile: deploy/cloud/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      CLOUD_API_PORT: "4000"
+      DATABASE_URL: postgresql://pizzaguys:${POSTGRES_PASSWORD}@postgres:5432/pizzaguys_cloud
+      JWT_SECRET: ${JWT_SECRET:?imposta JWT_SECRET in .env (almeno 32 caratteri)}
+      NIGHTLY_REPORT_ENABLED: ${NIGHTLY_REPORT_ENABLED:-true}
+      NIGHTLY_REPORT_HOUR: ${NIGHTLY_REPORT_HOUR:-4}
+      NIGHTLY_REPORT_MINUTE: ${NIGHTLY_REPORT_MINUTE:-30}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      EMAIL_FROM: ${EMAIL_FROM:-}
+      DEV_REPORT_EMAIL: ${DEV_REPORT_EMAIL:-}
+      EMAIL_MOCK_DIR: /data/emails
+    volumes:
+      - api_data:/data
+    ports:
+      - "127.0.0.1:${API_HOST_PORT:-4000}:4000"
+
+  web:
+    build:
+      context: ../..
+      dockerfile: deploy/cloud/Dockerfile.web
+      args:
+        NEXT_PUBLIC_CLOUD_API_URL: https://${API_DOMAIN:?imposta API_DOMAIN in .env}
+    restart: unless-stopped
+    depends_on:
+      - api
+    ports:
+      - "127.0.0.1:${WEB_HOST_PORT:-3000}:3000"
+
+  # Una tantum: crea le tabelle e i dati iniziali.
+  #   docker compose --profile setup run --rm setup
+  setup:
+    profiles: ["setup"]
+    build:
+      context: ../..
+      dockerfile: deploy/cloud/Dockerfile
+      target: build
+    depends_on:
+      postgres:
+        condition: service_healthy
+    working_dir: /app/packages/db
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://pizzaguys:${POSTGRES_PASSWORD}@postgres:5432/pizzaguys_cloud
+      SEED_ADMIN_EMAIL: ${SEED_ADMIN_EMAIL:-admin@pizzaguys.it}
+      SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD:?imposta SEED_ADMIN_PASSWORD in .env}
+    command:
+      - sh
+      - -c
+      - pnpm exec drizzle-kit push && pnpm exec tsx src/seed.ts && pnpm exec tsx src/seed-menu.ts
+
+  # Solo se sulla VPS le porte 80/443 sono libere (nessun altro proxy):
+  #   docker compose --profile caddy up -d
+  caddy:
+    profiles: ["caddy"]
+    image: caddy:2-alpine
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      API_DOMAIN: ${API_DOMAIN}
+      WEB_DOMAIN: ${WEB_DOMAIN}
+      API_HOST_PORT: ${API_HOST_PORT:-4000}
+      WEB_HOST_PORT: ${WEB_HOST_PORT:-3000}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+
+volumes:
+  pg_data:
+  api_data:
+  caddy_data:

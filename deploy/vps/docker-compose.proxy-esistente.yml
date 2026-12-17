@@ -1,0 +1,23 @@
+# Da usare quando sulla VPS c'è già un Caddy (o altro proxy) in un container,
+# come quello di dashboard-landing. Collega API e pannello alla rete Docker di
+# quel proxy, che li raggiunge per nome: pizzaguys-api:4000 e pizzaguys-web:3000.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.proxy-esistente.yml up -d --build
+#
+# PROXY_NETWORK (in .env) è la rete del proxy, es. dashboard-landing_default.
+services:
+  api:
+    networks:
+      default: {}
+      proxy:
+        aliases: [pizzaguys-api]
+  web:
+    networks:
+      default: {}
+      proxy:
+        aliases: [pizzaguys-web]
+
+networks:
+  proxy:
+    external: true
+    name: ${PROXY_NETWORK:?imposta PROXY_NETWORK in .env}

@@ -1,6 +1,6 @@
 # Deploy Cloud — T6.1
 
-Stack target: **Fly.io** o **Railway** (regione EU). Componenti:
+Stack target: **Fly.io** o **Railway** (regione EU), oppure una VPS con Docker: vedi [`deploy/vps`](../vps/README.md). Componenti:
 
 | Servizio | Porta | Note |
 |----------|-------|------|
