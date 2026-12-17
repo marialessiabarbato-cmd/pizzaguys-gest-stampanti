@@ -28,6 +28,9 @@ ENV NODE_ENV=production
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/apps/cloud-api/dist ./apps/cloud-api/dist
 COPY --from=build /app/apps/cloud-api/package.json ./apps/cloud-api/
+# pnpm mette le dipendenze dirette di cloud-api in apps/cloud-api/node_modules
+# (link verso /app/node_modules/.pnpm): senza questa riga node non trova @fastify/cors.
+COPY --from=build /app/apps/cloud-api/node_modules ./apps/cloud-api/node_modules
 COPY --from=build /app/packages ./packages
 EXPOSE 4000
 CMD ["node", "apps/cloud-api/dist/index.js"]
