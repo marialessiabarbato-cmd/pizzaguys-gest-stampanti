@@ -1,5 +1,8 @@
 # Cloud Pizza Guys su VPS (Docker)
 
+> Installazione attuale (Hostinger, `hubbi.wearedexin.com`, Caddy condiviso con dashboard-landing):
+> [`doc/CLOUD-ONLINE.md`](../../doc/CLOUD-ONLINE.md).
+
 Pubblica sulla VPS (es. Hostinger) i tre pezzi del Cloud, ognuno nel suo container:
 
 | Servizio | Cosa fa | Dove ascolta |

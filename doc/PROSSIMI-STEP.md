@@ -1,7 +1,7 @@
 # Prossimi step — checklist di validazione e todo
 
 > Da rivedere insieme. Aggiornato: **1 dicembre 2026** — `main` + `fix-16ott` (fix dei test in loco, [`PIANO-FIX-16-10.md`](PIANO-FIX-16-10.md)) + `feat/desktop-windows` (app Windows, piano rete R1–R4 e R7, palmare compatto). Cronologia del fatto: [`HANDOFF.md`](HANDOFF.md).
-> Rete, stampanti, dispositivi e continuità hanno un piano a parte (fasi R1–R7): fatto R1, R2, R3, R4 (parte locale), R7; restano R4 remoto (richiede Cloud online), R5 (device di riserva), R6 (RT).
+> Rete, stampanti, dispositivi e continuità hanno un piano a parte (fasi R1–R7): fatto R1, R2, R3, R4 (parte locale), R7; restano R4 remoto (il Cloud è online dal 17/12 su `hubbi.wearedexin.com`, vedi [`CLOUD-ONLINE.md`](CLOUD-ONLINE.md)), R5 (device di riserva), R6 (RT).
 > Legenda priorità: **P0** prima del pilota · **P1** consigliato per il pilota · **P2** dopo il pilota / Fase 7.
 
 ---
